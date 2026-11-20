@@ -928,7 +928,7 @@ function createOptimizedListener(
       const method = nodeReq.method || 'GET'
       const hasBody = method !== 'GET' && method !== 'HEAD'
 
-      const clHeader = nodeReq.headers['content-length']
+      const clHeader = hasBody ? nodeReq.headers['content-length'] : undefined
       const cl = clHeader != null ? +clHeader : -1
       const shouldBuffer = hasBody && cl >= 0 && cl <= bufferThreshold
 

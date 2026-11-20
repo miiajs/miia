@@ -171,6 +171,22 @@ for (const mode of ['optimized', 'native'] as const) {
       assert.match(received(), /^HTTP\/1\.1 100 Continue\r\n\r\nHTTP\/1\.1 413 /)
     })
 
+    it('is not checked on GET and HEAD', { timeout: 5000 }, async () => {
+      const { port } = await start(mode)
+      for (const method of ['GET', 'HEAD']) {
+        const socket = net.connect(port, '127.0.0.1')
+        await once(socket, 'connect')
+        const conn = listen(socket)
+        try {
+          socket.write(`${method} /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5000\r\n\r\n`)
+          await conn.until(/^HTTP\/1\.1 \d{3} /, 2000)
+          assert.match(conn.received(), /^HTTP\/1\.1 200 /, method)
+        } finally {
+          socket.destroy()
+        }
+      }
+    })
+
     it('close() waits for a connection draining a refused body no longer than the drain', {
       timeout: 5000,
     }, async () => {
