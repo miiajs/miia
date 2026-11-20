@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'bun:test'
 import { ResponseBuilder } from '../src/index.js'
+import { headerValue } from '../src/response.js'
+
+// Headers takes them, node:http and Deno refuse to write them
+const UNWRITABLE = ['\x01', '\x0b', '\x1f', '\x7f']
 
 describe('ResponseBuilder', () => {
   it('should build a default 200 response', () => {
@@ -73,5 +77,65 @@ describe('ResponseBuilder', () => {
     const builder = new ResponseBuilder().status(404).header('X-Foo', 'bar')
     expect(builder.getStatus()).toBe(404)
     expect(builder.getHeaders().get('X-Foo')).toBe('bar')
+  })
+
+  it('header() rejects a value with a control character other than tab', () => {
+    for (const char of UNWRITABLE) {
+      expect(() => new ResponseBuilder().header('X-File', `a${char}b`)).toThrow(TypeError)
+    }
+  })
+
+  it('redirect() rejects a location with a control character other than tab', () => {
+    for (const char of UNWRITABLE) {
+      expect(() => new ResponseBuilder().redirect(`/next${char}`)).toThrow(TypeError)
+    }
+  })
+
+  it('cookie() rejects a serialized cookie with a control character other than tab', () => {
+    for (const char of UNWRITABLE) {
+      expect(() => new ResponseBuilder().cookie('sid', 'abc', { priority: `high${char}` as never })).toThrow(TypeError)
+    }
+  })
+
+  it('a rejected header leaves the builder untouched', () => {
+    const builder = new ResponseBuilder()
+    expect(() => builder.header('X-File', 'a\x7fb')).toThrow(TypeError)
+    expect(builder._modified).toBe(false)
+    expect(builder.getHeaders().has('X-File')).toBe(false)
+  })
+
+  it('a rejected redirect leaves the status as it was', () => {
+    const builder = new ResponseBuilder()
+    expect(() => builder.redirect('/next\x01')).toThrow(TypeError)
+    expect(builder.getStatus()).toBe(200)
+    expect(builder.getHeaders().has('Location')).toBe(false)
+  })
+
+  it('keeps a tab and latin1 characters as given', () => {
+    const builder = new ResponseBuilder().header('X-Name', 'a\tb café').redirect('/a\tb café')
+    expect(builder.getHeaders().get('X-Name')).toBe('a\tb café')
+    expect(builder.getHeaders().get('Location')).toBe('/a\tb café')
+  })
+
+  it('leaves trimming of edge whitespace to Headers', () => {
+    const builder = new ResponseBuilder().header('X-Value', 'value\r\n')
+    expect(builder.getHeaders().get('X-Value')).toBe('value')
+  })
+
+  it('stores a number passed as a header value as its string', () => {
+    const builder = new ResponseBuilder().header('X-Count', 42 as never)
+    expect(builder.getHeaders().get('X-Count')).toBe('42')
+  })
+})
+
+describe('headerValue', () => {
+  it('returns a clean value as it is', () => {
+    expect(headerValue('X-Name', 'plain value')).toBe('plain value')
+  })
+
+  it('throws for DEL, naming the header', () => {
+    expect(() => headerValue('X-File', 'a\x7fb')).toThrow(
+      new TypeError('Invalid character in the value of header "X-File"'),
+    )
   })
 })

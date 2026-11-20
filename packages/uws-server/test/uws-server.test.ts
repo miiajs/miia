@@ -610,6 +610,48 @@ describe('uws-server', () => {
       assert.equal(body.statusCode, 500)
       assert.equal(body.message, 'Internal Server Error')
     })
+
+    it('should check the status of a Response as a real Response does', async () => {
+      const native = globalThis.Response
+      const port = nextPort++
+      server = await serve({ port, fetch: () => new Response('ok') })
+
+      assert.notEqual(globalThis.Response, native)
+      assert.throws(() => new Response('x', { status: 99 }), RangeError)
+      assert.throws(() => new Response('x', { status: '200 OK\r\nx-injected: 1' as never }), RangeError)
+      assert.equal(new Response('x', { status: '201' as never }).status, 201)
+    })
+
+    it('should return 500 when handler builds a Response with a status line in its status', async () => {
+      const port = nextPort++
+      server = await serve({
+        port,
+        fetch: () => new Response('ok', { status: '200 OK\r\nx-injected: 1' as never }),
+      })
+
+      const { socket, readResponse } = await connectRaw(port)
+      try {
+        socket.write('GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n')
+        const res = await readResponse()
+        assert.equal(res.status, 500)
+        assert.equal(res.headers['x-injected'], undefined)
+        assert.equal(JSON.parse(res.body).statusCode, 500)
+      } finally {
+        socket.destroy()
+      }
+    })
+
+    it('should return 500 when handler builds a Response with a status out of range', async () => {
+      const port = nextPort++
+      server = await serve({
+        port,
+        fetch: () => new Response('x', { status: 99 }),
+      })
+
+      const res = await request(`http://localhost:${port}/status`)
+      assert.equal(res.status, 500)
+      assert.equal(JSON.parse(res.body).statusCode, 500)
+    })
   })
 
   // ── Native mode ───────────────────────────────────────────

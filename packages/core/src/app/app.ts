@@ -3,7 +3,7 @@ import { CLOSED, Container, REQUEST_CONTEXT, requestContextReplaced, type Shutdo
 import { DiscoveryService } from '../discovery/index.js'
 import { type AddRouteOptions, type GlobalGuardBinding, type MatchResult, Router } from '../router.js'
 import { compose, guardToMiddleware, type Pipeline } from '../middleware.js'
-import { ResponseBuilder } from '../response.js'
+import { headerValue, ResponseBuilder } from '../response.js'
 import {
   BadRequestException,
   errorBody,
@@ -137,6 +137,7 @@ const JSON_RESPONSE_INIT = Object.freeze({
 const ERROR_HEADERS = Object.freeze({ 'content-type': 'application/json' })
 const NOT_FOUND_INIT = Object.freeze({ status: 404, headers: ERROR_HEADERS })
 const DONE = Promise.resolve()
+const IS_DENO = 'Deno' in globalThis
 
 // Stripped from merged headers on the error path: stale values would mis-describe
 // the fresh JSON error envelope and cause clients to mis-parse or hang.
@@ -636,6 +637,7 @@ export class Miia {
     if (result != null && !res._modified && method !== 'HEAD' && !(result instanceof Response)) {
       response = new Response(JSON.stringify(result), JSON_RESPONSE_INIT)
     } else if (result instanceof Response) {
+      if (IS_DENO) assertWritableHeaders(result.headers)
       response = method === 'HEAD' ? new Response(null, { status: result.status, headers: result.headers }) : result
     } else {
       if (result != null && !hasBody(res)) {
@@ -721,7 +723,7 @@ export class Miia {
   private handleError(error: unknown, ctx: Context): Response {
     let httpError: HttpException
 
-    if (error instanceof HttpException) {
+    if (error instanceof HttpException && isResponseStatus(error.statusCode)) {
       httpError = error
     } else if (isBodyLimitError(error)) {
       // An adapter's or Bun's body cap, exceeded mid-stream (chunked bodies)
@@ -860,6 +862,19 @@ export function denoListenFetch(fetch: FetchHandler, ceiling: number | false): F
   if (ceiling === false) return fetch
   return (req, info) =>
     req.method === 'GET' || req.method === 'HEAD' ? fetch(req, info) : fetch(applyBodyCeiling(req, ceiling), info)
+}
+
+/**
+ * A header value Deno cannot write makes it panic, so a returned Response is checked before it gets there.
+ * @internal Exported for tests, not from the package.
+ */
+export function assertWritableHeaders(headers: Headers): void {
+  for (const [name, value] of headers) headerValue(name, value)
+}
+
+/** `new Response()` throws for a status outside 200..599, so an exception with one cannot be the error response. */
+function isResponseStatus(code: number): boolean {
+  return Number.isInteger(code) && code >= 200 && code <= 599
 }
 
 /** Whether the handler or a middleware already gave the response a body - `_body` is private to ResponseBuilder. */

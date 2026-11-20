@@ -1,6 +1,16 @@
 import type { CookieOptions } from './cookies.js'
 import { serializeCookie } from './cookies.js'
 
+// What Headers lets through and node:http and Deno refuse to write: C0 controls but tab, and DEL
+const UNWRITABLE = /[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]/
+
+/** @internal */
+export function headerValue(name: string, value: string): string {
+  const text = typeof value === 'string' ? value : String(value)
+  if (UNWRITABLE.test(text)) throw new TypeError(`Invalid character in the value of header "${name}"`)
+  return text
+}
+
 export class ResponseBuilder {
   private _status = 200
   private _headers: Headers | null = null
@@ -19,8 +29,9 @@ export class ResponseBuilder {
   }
 
   header(name: string, value: string): this {
+    const text = headerValue(name, value)
     this._modified = true
-    this.ensureHeaders().set(name, value)
+    this.ensureHeaders().set(name, text)
     return this
   }
 
@@ -51,8 +62,9 @@ export class ResponseBuilder {
    * headers. Defaults `path` to `'/'`. `options.maxAge` is in **seconds**.
    */
   cookie(name: string, value: string, options?: CookieOptions): this {
+    const cookie = headerValue('Set-Cookie', serializeCookie(name, value, { path: '/', ...options }))
     this._modified = true
-    this.ensureHeaders().append('Set-Cookie', serializeCookie(name, value, { path: '/', ...options }))
+    this.ensureHeaders().append('Set-Cookie', cookie)
     return this
   }
 
@@ -62,9 +74,10 @@ export class ResponseBuilder {
   }
 
   redirect(url: string, status = 302): this {
+    const location = headerValue('Location', url)
     this._modified = true
     this._status = status
-    this.ensureHeaders().set('Location', url)
+    this.ensureHeaders().set('Location', location)
     return this
   }
 

@@ -426,6 +426,16 @@ function createRequestProxy(
 const GlobalRequest = globalThis.Request
 const GlobalResponse = globalThis.Response
 
+/** The status a real Response takes: 200 to 599, a fraction cut off. */
+function responseStatus(init: ResponseInit | undefined): number {
+  if (init?.status === undefined) return 200
+  const status = Math.trunc(+init.status)
+  if (!(status >= 200 && status <= 599)) {
+    throw new RangeError(`The status provided (${init.status}) is outside the range [200, 599].`)
+  }
+  return status
+}
+
 class LightResponse {
   #body: any
   #init: any
@@ -434,10 +444,11 @@ class LightResponse {
   [CACHE]?: [number, any, any]
 
   constructor(body?: BodyInit | null, init?: ResponseInit) {
+    const status = responseStatus(init)
     this.#body = body ?? null
     this.#init = init
     if (body === null || typeof body === 'string' || body instanceof Uint8Array) {
-      this[CACHE] = [init?.status ?? 200, body, init?.headers]
+      this[CACHE] = [status, body, init?.headers]
     }
   }
 
@@ -541,7 +552,7 @@ function headersToObject(headers: Headers): Record<string, string | string[]> {
 }
 
 /** Fast path: write cached response directly (writeHead + end). Fallback: streaming. */
-function sendResponse(nodeRes: ServerResponse, response: any): void {
+function sendResponse(nodeRes: ServerResponse, response: any): void | Promise<void> {
   if (nodeRes.closed || nodeRes.writableEnded) return
 
   const cached = response[CACHE]
@@ -574,7 +585,17 @@ function sendResponse(nodeRes: ServerResponse, response: any): void {
     nodeRes.end(body)
     return
   }
-  sendFullResponse(nodeRes, response)
+  return sendFullResponse(nodeRes, response)
+}
+
+/** A throw while the response is written must not escape: on the async path nothing would catch it. */
+function safeSend(nodeRes: ServerResponse, response: any, logger: LoggerLike): void {
+  try {
+    const pending = sendResponse(nodeRes, response)
+    if (pending) pending.catch((error) => sendError(nodeRes, error, logger, true))
+  } catch (error) {
+    sendError(nodeRes, error, logger, true)
+  }
 }
 
 /** Streaming fallback: read body via ReadableStream reader loop */
@@ -589,6 +610,7 @@ async function sendFullResponse(nodeRes: ServerResponse, response: Response): Pr
   }
 
   const reader = response.body.getReader()
+  let complete = false
   try {
     while (true) {
       const { done, value } = await reader.read()
@@ -596,9 +618,11 @@ async function sendFullResponse(nodeRes: ServerResponse, response: Response): Pr
       if (nodeRes.closed || nodeRes.writableEnded) break
       nodeRes.write(value)
     }
+    complete = true
   } finally {
     reader.releaseLock()
-    if (!nodeRes.writableEnded) nodeRes.end()
+    // Not ended: a body cut off by its source must not look complete
+    if (complete && !nodeRes.writableEnded) nodeRes.end()
   }
 }
 
@@ -616,9 +640,21 @@ function sendRefusal(nodeRes: ServerResponse, method: string): void {
   nodeRes.end(body)
 }
 
-function sendError(nodeRes: ServerResponse, error: unknown, logger: LoggerLike): void {
-  if (nodeRes.headersSent || nodeRes.closed) return
+function sendError(nodeRes: ServerResponse, error: unknown, logger: LoggerLike, failedWrite = false): void {
+  if (nodeRes.closed || nodeRes.destroyed) return
   logger.error('Unhandled error', error instanceof Error ? (error.stack ?? error.message) : String(error), 'NodeServer')
+  // A response under way cannot be completed, and the client must not take the part it got for the whole body
+  if (nodeRes.headersSent) {
+    nodeRes.destroy()
+    return
+  }
+  if (failedWrite) {
+    for (const name of nodeRes.getHeaderNames()) nodeRes.removeHeader(name)
+    // writeHead(204 | 304, ...) marks the response bodiless before it checks the header values: the 500 then goes
+    // out with no body or framing, and only the close ends it
+    nodeRes.setHeader('Connection', 'close')
+    nodeRes.statusMessage = 'Internal Server Error'
+  }
   nodeRes.writeHead(500, { 'Content-Type': 'application/json' })
   nodeRes.end(JSON.stringify({ statusCode: 500, error: 'Internal Server Error', message: 'Internal Server Error' }))
 }
@@ -981,7 +1017,7 @@ function createOptimizedListener(
         result.then(
           (res) => {
             closeIfBodyUnread(nodeReq, nodeRes, hasBody)
-            sendResponse(nodeRes, res)
+            safeSend(nodeRes, res, logger)
           },
           (err) => {
             closeIfBodyUnread(nodeReq, nodeRes, hasBody)
@@ -990,7 +1026,7 @@ function createOptimizedListener(
         )
       } else {
         closeIfBodyUnread(nodeReq, nodeRes, hasBody)
-        sendResponse(nodeRes, result)
+        safeSend(nodeRes, result, logger)
       }
     } catch (error) {
       sendError(nodeRes, error, logger)
@@ -1011,6 +1047,7 @@ function createNativeListener(
   maxBodySize: number | false,
 ) {
   return async (nodeReq: IncomingMessage, nodeRes: ServerResponse) => {
+    let writing = false
     try {
       const method = (nodeReq.method ?? 'GET').toUpperCase()
       if (maxBodySize !== false && method !== 'GET' && method !== 'HEAD') {
@@ -1031,9 +1068,10 @@ function createNativeListener(
       }
       const response = await handler(request)
       closeIfBodyUnread(nodeReq, nodeRes, method !== 'GET' && method !== 'HEAD')
+      writing = true
       await sendFullResponse(nodeRes, response)
     } catch (error) {
-      sendError(nodeRes, error, logger)
+      sendError(nodeRes, error, logger, writing)
     }
   }
 }

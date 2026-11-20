@@ -7,6 +7,7 @@ import {
   createToken,
   ForbiddenException,
   Get,
+  HttpException,
   inject,
   Injectable,
   Miia,
@@ -21,6 +22,7 @@ import {
   GUARD_FACTORY,
 } from '../src/index.js'
 import { Container } from '../src/di-container.js'
+import { assertWritableHeaders } from '../src/app/app.js'
 
 // Helper to make requests to the app
 async function request(
@@ -240,6 +242,59 @@ describe('Miia Application', () => {
         error: 'Internal Server Error',
         message: 'Internal Server Error',
       })
+    })
+
+    it('answers 500 for a header value node:http and Deno cannot write', async () => {
+      @Controller('/')
+      class Ctrl {
+        @Get('/file')
+        handler(ctx: RequestContext) {
+          ctx.res.header('x-file', 'a\x7fb')
+          return { ok: true }
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M)
+      const res = await request(app, 'GET', '/file')
+      expect(res.status).toBe(500)
+      expect(res.headers.get('x-file')).toBeNull()
+      expect(await res.json()).toEqual({
+        statusCode: 500,
+        error: 'Internal Server Error',
+        message: 'Internal Server Error',
+      })
+    })
+
+    it('answers 500 for an HttpException whose status is not a response status', async () => {
+      @Controller('/')
+      class Ctrl {
+        @Get('/low')
+        low(_ctx: RequestContext) {
+          throw new HttpException(99, 'x')
+        }
+
+        @Get('/nan')
+        nan(_ctx: RequestContext) {
+          throw new HttpException(Number.NaN, 'x')
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M)
+      for (const path of ['/low', '/nan']) {
+        const res = await request(app, 'GET', path)
+        expect(res.status).toBe(500)
+        expect(await res.json()).toEqual({
+          statusCode: 500,
+          error: 'Internal Server Error',
+          message: 'Internal Server Error',
+        })
+      }
     })
   })
 
@@ -473,6 +528,67 @@ describe('Miia Application', () => {
       const app = new Miia({ logger: false }).register(M)
       const res = await request(app, 'GET', '/fail')
       expect(res.headers.getSetCookie()).toContain('sid=xyz')
+    })
+
+    it('preserves global middleware headers on the 500 for an unwritable header value', async () => {
+      const requestId: Middleware = async (ctx, next) => {
+        ctx.res.header('X-Request-Id', 'req-7')
+        await next()
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/file')
+        handler(ctx: RequestContext) {
+          ctx.res.header('x-file', 'a\x7fb')
+          return { ok: true }
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M).use(requestId)
+      const res = await request(app, 'GET', '/file')
+      expect(res.status).toBe(500)
+      expect(res.headers.get('x-request-id')).toBe('req-7')
+      expect(res.headers.get('x-file')).toBeNull()
+      expect(await res.json()).toEqual({
+        statusCode: 500,
+        error: 'Internal Server Error',
+        message: 'Internal Server Error',
+      })
+    })
+
+    it('preserves middleware headers on the 500 for an HttpException without a response status', async () => {
+      const requestId: Middleware = async (ctx, next) => {
+        ctx.res.header('X-Request-Id', 'req-8')
+        await next()
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/low')
+        low(_ctx: RequestContext) {
+          throw new HttpException(99, 'x')
+        }
+
+        @Get('/nan')
+        nan(_ctx: RequestContext) {
+          throw new HttpException(Number.NaN, 'x')
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M).use(requestId)
+      for (const path of ['/low', '/nan']) {
+        const res = await request(app, 'GET', path)
+        expect(res.status).toBe(500)
+        expect(res.headers.get('x-request-id')).toBe('req-8')
+        expect(((await res.json()) as { statusCode: number }).statusCode).toBe(500)
+      }
     })
   })
 
@@ -1907,5 +2023,18 @@ describe('app.provide()', () => {
     await app.init()
     expect(app.get(Stamp)).not.toBe(app.get(Stamp))
     expect(app.get(Single)).toBe(app.get(Single))
+  })
+})
+
+// respond() runs it on a returned Response on Deno only
+describe('assertWritableHeaders', () => {
+  it('throws for a value with a control character other than tab', () => {
+    const headers = new Headers({ 'X-Ok': 'fine', 'X-File': 'a\x01b' })
+    expect(() => assertWritableHeaders(headers)).toThrow(TypeError)
+  })
+
+  it('passes clean headers', () => {
+    const headers = new Headers({ 'X-Name': 'a\tb café', 'Content-Type': 'application/json' })
+    expect(() => assertWritableHeaders(headers)).not.toThrow()
   })
 })

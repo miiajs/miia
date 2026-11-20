@@ -389,6 +389,16 @@ function createRequestProxy(
 
 const GlobalResponse = globalThis.Response
 
+/** The status a real Response takes: 200 to 599, a fraction cut off. */
+function responseStatus(init: ResponseInit | undefined): number {
+  if (init?.status === undefined) return 200
+  const status = Math.trunc(+init.status)
+  if (!(status >= 200 && status <= 599)) {
+    throw new RangeError(`The status provided (${init.status}) is outside the range [200, 599].`)
+  }
+  return status
+}
+
 class LightResponse {
   #body: BodyInit | null
   #init: ResponseInit | undefined
@@ -397,15 +407,12 @@ class LightResponse {
   [CACHE]?: [number, any, any]
 
   constructor(body?: BodyInit | null, init?: ResponseInit) {
+    const status = responseStatus(init)
     this.#body = body ?? null
     this.#init = init
     if (body === null || typeof body === 'string' || body instanceof Uint8Array) {
       const h = init?.headers
-      this[CACHE] = [
-        init?.status ?? 200,
-        body,
-        h == null ? null : h instanceof Headers ? h : new Headers(h as HeadersInit),
-      ]
+      this[CACHE] = [status, body, h == null ? null : h instanceof Headers ? h : new Headers(h as HeadersInit)]
     }
   }
 
