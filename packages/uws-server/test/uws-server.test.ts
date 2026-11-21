@@ -4,6 +4,7 @@ import { once } from 'node:events'
 import * as http from 'node:http'
 import * as net from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { HttpException, Miia } from '@miiajs/core'
 import { serve } from '../dist/index.js'
 
 function request(
@@ -107,6 +108,37 @@ async function connectRaw(port: number) {
 
   return { socket, readResponse }
 }
+
+/** Writes `requests` on one connection; what came back once `until` matches it, and a moment more. */
+async function exchange(port: number, requests: string, until: RegExp): Promise<string> {
+  const socket = net.connect(port, '127.0.0.1')
+  await once(socket, 'connect')
+  let received = ''
+  socket.setEncoding('latin1')
+  socket.on('data', (chunk: string) => {
+    received += chunk
+  })
+  socket.on('error', () => {})
+  try {
+    socket.write(requests)
+    const started = Date.now()
+    while (!until.test(received) && Date.now() - started < 2000) await sleep(5)
+    // Bytes a bodiless answer should not have carried come before the next answer, but give stragglers a chance
+    await sleep(50)
+    return received
+  } finally {
+    socket.destroy()
+  }
+}
+
+/** The head of the first response, lower-cased, and everything after its blank line. */
+function splitHead(text: string): [string, string] {
+  const end = text.indexOf('\r\n\r\n')
+  assert.notEqual(end, -1, text)
+  return [text.slice(0, end).toLowerCase(), text.slice(end + 4)]
+}
+
+const HEAD_THEN_GET = 'HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\nGET / HTTP/1.1\r\nHost: localhost\r\n\r\n'
 
 let nextPort = 19234
 
@@ -309,6 +341,80 @@ describe('uws-server', () => {
       assert.equal(res.body, '')
       assert.equal(res.headers['x-test'], 'head')
     })
+
+    it('should report the length of a body it does not send', async () => {
+      const port = nextPort++
+      server = await serve({ port, fetch: () => new Response('hello') })
+
+      const received = await exchange(port, HEAD_THEN_GET, /HTTP\/1\.1[\s\S]*HTTP\/1\.1[\s\S]*\r\n\r\nhello$/)
+      const [head, rest] = splitHead(received)
+      assert.match(head, /^http\/1\.1 200\b/)
+      assert.match(head, /\r\ncontent-length: 5(\r\n|$)/)
+      // A body byte after the head would be read as the start of the next answer
+      assert.match(rest, /^HTTP\/1\.1 200\b/)
+      const [next, body] = splitHead(rest)
+      assert.match(next, /\r\ncontent-length: 5(\r\n|$)/)
+      assert.equal(body, 'hello')
+    })
+
+    it('should cancel a streamed body it does not send', async () => {
+      const port = nextPort++
+      let cancelled = 0
+      server = await serve({
+        port,
+        fetch: () => {
+          let pulls = 0
+          const body = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (pulls++ === 0) controller.enqueue(new TextEncoder().encode('hello'))
+              else controller.close()
+            },
+            cancel() {
+              cancelled++
+            },
+          })
+          return new Response(body, { headers: { 'content-length': '5' } })
+        },
+      })
+
+      const received = await exchange(port, HEAD_THEN_GET, /HTTP\/1\.1[\s\S]*HTTP\/1\.1[\s\S]*\r\n\r\nhello$/)
+      const [head, rest] = splitHead(received)
+      assert.match(head, /^http\/1\.1 200\b/)
+      assert.match(head, /\r\ncontent-length: 5(\r\n|$)/)
+      assert.match(rest, /^HTTP\/1\.1 200\b/)
+      assert.equal(splitHead(rest)[1], 'hello')
+      assert.equal(cancelled, 1)
+    })
+  })
+
+  // ── Null body statuses through Miia ───────────────────────
+
+  describe('null body statuses through Miia', () => {
+    for (const mode of ['optimized', 'native'] as const) {
+      it(`should answer an HttpException(304) with no body (${mode} mode)`, async () => {
+        const port = nextPort++
+        const app = new Miia({ logger: false, shutdownHooks: false })
+        app.addRoute('GET', '/gone', () => {
+          throw new HttpException(304, 'x')
+        })
+        app.addRoute('GET', '/next', () => ({ next: true }))
+        await app.listen(port, '127.0.0.1', (options) => serve({ ...options, mode }))
+        try {
+          const received = await exchange(
+            port,
+            'GET /gone HTTP/1.1\r\nHost: localhost\r\n\r\nGET /next HTTP/1.1\r\nHost: localhost\r\n\r\n',
+            /\{"next":true\}/,
+          )
+          const [head, rest] = splitHead(received)
+          assert.match(head, /^http\/1\.1 304\b/)
+          assert.doesNotMatch(head, /content-type/)
+          assert.match(rest, /^HTTP\/1\.1 200\b/)
+          assert.ok(splitHead(rest)[1].includes('{"next":true}'), rest)
+        } finally {
+          await app.destroy()
+        }
+      })
+    }
   })
 
   // ── Response types ────────────────────────────────────────
@@ -620,6 +726,22 @@ describe('uws-server', () => {
       assert.throws(() => new Response('x', { status: 99 }), RangeError)
       assert.throws(() => new Response('x', { status: '200 OK\r\nx-injected: 1' as never }), RangeError)
       assert.equal(new Response('x', { status: '201' as never }).status, 201)
+    })
+
+    it('should refuse a body under 204, 205 or 304 as a real Response does', async () => {
+      const native = globalThis.Response
+      const port = nextPort++
+      server = await serve({ port, fetch: () => new Response('ok') })
+
+      assert.notEqual(globalThis.Response, native)
+      for (const status of [204, 205, 304]) {
+        for (const body of ['x', '', new Uint8Array([1]), new ReadableStream()]) {
+          assert.throws(() => new Response(body, { status }), TypeError, `${status}, ${body.constructor.name}`)
+        }
+        assert.throws(() => Response.json({ a: 1 }, { status }), TypeError, `Response.json(), ${status}`)
+        assert.equal(new Response(null, { status }).status, status)
+        assert.equal(new Response(undefined, { status }).status, status)
+      }
     })
 
     it('should return 500 when handler builds a Response with a status line in its status', async () => {

@@ -445,6 +445,9 @@ class LightResponse {
 
   constructor(body?: BodyInit | null, init?: ResponseInit) {
     const status = responseStatus(init)
+    if (body != null && (status === 204 || status === 205 || status === 304)) {
+      throw new TypeError('Response with null body status cannot have body')
+    }
     this.#body = body ?? null
     this.#init = init
     if (body === null || typeof body === 'string' || body instanceof Uint8Array) {

@@ -993,6 +993,127 @@ describe('Miia Application', () => {
     })
   })
 
+  describe('statuses without a body (204, 205, 304)', () => {
+    it('answers an HttpException with that status and no body, keeping middleware headers', async () => {
+      const requestId: Middleware = async (ctx, next) => {
+        ctx.res.header('X-Request-Id', 'req-9')
+        await next()
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/:code')
+        handler(ctx: RequestContext) {
+          throw new HttpException(Number(ctx.params.code), 'x')
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M).use(requestId)
+      for (const code of [204, 205, 304]) {
+        const res = await request(app, 'GET', `/${code}`)
+        expect(res.status).toBe(code)
+        expect(await res.text()).toBe('')
+        expect(res.headers.get('content-type')).toBeNull()
+        expect(res.headers.get('x-request-id')).toBe('req-9')
+      }
+    })
+
+    it('does not serialize what a @Status(204) handler returns', async () => {
+      @Controller('/')
+      class Ctrl {
+        @Get('/')
+        @Status(204)
+        handler(_ctx: RequestContext) {
+          return { a: 1 }
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M)
+      const res = await request(app, 'GET', '/')
+      expect(res.status).toBe(204)
+      expect(await res.text()).toBe('')
+      expect(res.headers.get('content-type')).toBeNull()
+    })
+
+    it('drops a body set on ctx.res with the headers that described it', async () => {
+      @Controller('/')
+      class Ctrl {
+        @Get('/')
+        handler(ctx: RequestContext) {
+          ctx.res.status(204).json({ a: 1 })
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M)
+      const res = await request(app, 'GET', '/')
+      expect(res.status).toBe(204)
+      expect(await res.text()).toBe('')
+      expect(res.headers.get('content-type')).toBeNull()
+      expect(res.headers.get('content-length')).toBeNull()
+    })
+
+    it('keeps the other headers of a 304 and ignores the returned value', async () => {
+      @Controller('/')
+      class Ctrl {
+        @Get('/')
+        handler(ctx: RequestContext) {
+          ctx.res.status(304).header('ETag', '"x"')
+          return { a: 1 }
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M)
+      const res = await request(app, 'GET', '/')
+      expect(res.status).toBe(304)
+      expect(await res.text()).toBe('')
+      expect(res.headers.get('etag')).toBe('"x"')
+      expect(res.headers.get('content-type')).toBeNull()
+    })
+
+    it('cancels a stream set on ctx.res', async () => {
+      let cancelled = false
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/')
+        handler(ctx: RequestContext) {
+          let pulls = 0
+          const readable = new ReadableStream({
+            pull(controller) {
+              if (pulls++ === 0) controller.enqueue(new TextEncoder().encode('x'))
+              else controller.close()
+            },
+            cancel() {
+              cancelled = true
+            },
+          })
+          ctx.res.status(204).stream(readable)
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M)
+      const res = await request(app, 'GET', '/')
+      expect(res.status).toBe(204)
+      expect(await res.text()).toBe('')
+      expect(cancelled).toBe(true)
+    })
+  })
+
   describe('rawQuery', () => {
     it('should expose rawQuery with duplicate params', async () => {
       @Controller('/')

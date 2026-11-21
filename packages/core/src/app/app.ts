@@ -627,8 +627,9 @@ export class Miia {
   /**
    * The one place a result becomes the response, then the request scope ends. A body the handler or a
    * middleware already set is kept, under its own Content-Type, for GET and HEAD alike; HEAD never
-   * serializes the result, it only gets the Content-Type a GET would. A returned `ctx.res` is no result:
-   * the response is built from it.
+   * serializes the result, it only gets the Content-Type a GET would. Under 204, 205 or 304 there is no
+   * body at all: the result is not serialized, and a body set on `ctx.res` is dropped. A returned `ctx.res`
+   * is no result: the response is built from it.
    */
   private respond(result: unknown, ctx: Context, method: string): Response {
     const res = ctx.res
@@ -639,6 +640,8 @@ export class Miia {
     } else if (result instanceof Response) {
       if (IS_DENO) assertWritableHeaders(result.headers)
       response = method === 'HEAD' ? new Response(null, { status: result.status, headers: result.headers }) : result
+    } else if (isNullBodyStatus(res.getStatus())) {
+      response = withoutBody(res)
     } else {
       if (result != null && !hasBody(res)) {
         if (method !== 'HEAD') sendJson(res, result)
@@ -733,16 +736,18 @@ export class Miia {
       httpError = new InternalServerException()
     }
 
-    const body = ctx.req.method === 'HEAD' ? null : JSON.stringify(httpError.toJSON())
+    const status = httpError.statusCode
+    const empty = isNullBodyStatus(status)
+    const body = empty || ctx.req.method === 'HEAD' ? null : JSON.stringify(httpError.toJSON())
 
     // Preserve middleware-set headers (CORS, X-Request-Id, tracing, Set-Cookie, ...). Edited in place, not
     // copied: the response is the last use of them, only an onDestroy() reaching ctx.res through
     // REQUEST_CONTEXT would see the edit.
     const headers = headersOf(ctx.res)
-    if (headers === null) return new Response(body, { status: httpError.statusCode, headers: ERROR_HEADERS })
+    if (headers === null) return new Response(body, empty ? { status } : { status, headers: ERROR_HEADERS })
     for (const name of BODY_HEADERS_TO_STRIP) headers.delete(name)
-    headers.set('Content-Type', 'application/json')
-    return new Response(body, { status: httpError.statusCode, headers })
+    if (!empty) headers.set('Content-Type', 'application/json')
+    return new Response(body, { status, headers })
   }
 }
 
@@ -875,6 +880,22 @@ export function assertWritableHeaders(headers: Headers): void {
 /** `new Response()` throws for a status outside 200..599, so an exception with one cannot be the error response. */
 function isResponseStatus(code: number): boolean {
   return Number.isInteger(code) && code >= 200 && code <= 599
+}
+
+/** 204, 205 and 304: a response with one of these statuses has no body. */
+function isNullBodyStatus(status: number): boolean {
+  return status === 204 || status === 205 || status === 304
+}
+
+/** The response of a null body status: a body set on `ctx.res` is dropped with the headers that described it. */
+function withoutBody(res: ResponseBuilder): Response {
+  const body = (res as unknown as { _body: BodyInit | null })._body
+  const headers = headersOf(res)
+  if (body !== null) {
+    if (body instanceof ReadableStream) body.cancel().catch(() => {})
+    if (headers !== null) for (const name of BODY_HEADERS_TO_STRIP) headers.delete(name)
+  }
+  return new Response(null, { status: res.getStatus(), headers: headers ?? undefined })
 }
 
 /** Whether the handler or a middleware already gave the response a body - `_body` is private to ResponseBuilder. */

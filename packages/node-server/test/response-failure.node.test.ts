@@ -4,6 +4,7 @@ import { once } from 'node:events'
 import * as net from 'node:net'
 import type { AddressInfo } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { Miia } from '@miiajs/core'
 import { type ServeOptions, type ServerHandle, serve } from '../dist/index.js'
 
 // Runs on Node (`bun run test:node-server`): a response node:http refuses to write, or a body whose source fails, has
@@ -326,3 +327,63 @@ describe('optimized mode: the status of a Response', () => {
     await assertNextServed(port)
   })
 })
+
+describe('optimized mode: a body under 204, 205 or 304', () => {
+  it('is refused as a real Response refuses it', async () => {
+    await start('optimized', () => new Response('ok'))
+    assert.notEqual(globalThis.Response, NativeResponse, 'Response was not replaced')
+    for (const status of [204, 205, 304]) {
+      for (const body of ['x', '', new Uint8Array([1]), new ReadableStream()]) {
+        assert.throws(() => new Response(body, { status }), TypeError, `${status}, ${body.constructor.name}`)
+      }
+      assert.throws(() => Response.json({ a: 1 }, { status }), TypeError, `Response.json(), ${status}`)
+      assert.equal(new Response(null, { status }).status, status)
+      assert.equal(new Response(undefined, { status }).status, status)
+    }
+  })
+
+  it('a handler that returns one is answered with a 500', { timeout: 5000 }, async () => {
+    const { port, errors } = await start(
+      'optimized',
+      serving(() => new Response('x', { status: 204 })),
+    )
+    const res = await fetch(`http://127.0.0.1:${port}/`)
+    assert.equal(res.status, 500)
+    assert.equal(await res.text(), BODY_500)
+    assert.equal(errors.length, 1)
+    assert.match(errors[0], /TypeError/)
+    await assertNextServed(port)
+  })
+})
+
+for (const mode of ['optimized', 'native'] as const) {
+  describe(`${mode} mode: a value returned under @Status(204)`, () => {
+    it('goes out as a 204 with no body, and the next request on the connection gets its own answer', {
+      timeout: 5000,
+    }, async () => {
+      const port = await freePort()
+      const app = new Miia({ logger: false, shutdownHooks: false })
+      // What @Status(204) does - Node's type stripping has no decorators
+      app.addRoute('GET', '/empty', (ctx) => {
+        ctx.res.status(204)
+        return { a: 1 }
+      })
+      app.addRoute('GET', '/next', () => ({ next: true }))
+      await app.listen(port, '127.0.0.1', (options) => serve({ ...options, mode }))
+      const { socket, conn } = await connect(port)
+      try {
+        socket.write('GET /empty HTTP/1.1\r\nHost: localhost\r\n\r\nGET /next HTTP/1.1\r\nHost: localhost\r\n\r\n')
+        assert.ok(await conn.until(/\{"next":true\}/, 2000), `no answer to the next request: ${conn.received()}`)
+        const received = conn.received()
+        const head = headOf(received)
+        assert.equal(head[0], 'http/1.1 204 no content')
+        assert.ok(!head.some((line) => line.startsWith('content-length:')), head.join(' | '))
+        // A body byte after the head would be read as the start of the next answer
+        assert.match(received.slice(received.indexOf('\r\n\r\n') + 4), /^HTTP\/1\.1 200 OK\r\n/)
+      } finally {
+        socket.destroy()
+        await app.destroy()
+      }
+    })
+  })
+}

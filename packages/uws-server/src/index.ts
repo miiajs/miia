@@ -408,6 +408,9 @@ class LightResponse {
 
   constructor(body?: BodyInit | null, init?: ResponseInit) {
     const status = responseStatus(init)
+    if (body != null && (status === 204 || status === 205 || status === 304)) {
+      throw new TypeError('Response with null body status cannot have body')
+    }
     this.#body = body ?? null
     this.#init = init
     if (body === null || typeof body === 'string' || body instanceof Uint8Array) {
@@ -881,14 +884,17 @@ export const serve = async ({
           res.writeStatus(`${status}`)
           const length = headers ? writeHeaders(res, headers instanceof Headers ? headers : new Headers(headers)) : -1
           if (body === null) endEmpty(status, length)
+          else if (bodiless(method, status)) endEmpty(status, length >= 0 ? length : byteLength(body))
           else res.end(body)
         })
         finish()
         return
       }
 
-      // No body (e.g. native mode 204, a HEAD answer)
-      if (!response.body) {
+      // No body (e.g. native mode 204), or one the answer must not carry - the stream is not read
+      const body = response.body
+      if (!body || bodiless(method, response.status)) {
+        body?.cancel().catch(() => {})
         releaseBody()
         res.cork(() => {
           res.writeStatus(`${response.status}`)
@@ -1116,6 +1122,16 @@ function writeHeaders(res: HttpResponse, headers: Headers): number {
     else if (key !== 'transfer-encoding') res.writeHeader(key, value)
   })
   return length
+}
+
+/** A HEAD, 204 or 304 answer: no body bytes go on the wire, whatever the Response holds. */
+function bodiless(method: string, status: number): boolean {
+  return method === 'HEAD' || status === 204 || status === 304
+}
+
+/** The length a GET would send for a cached body. */
+function byteLength(body: string | Uint8Array): number {
+  return typeof body === 'string' ? Buffer.byteLength(body) : body.byteLength
 }
 
 /** A response body chunk as bytes - a stream may yield strings or other views, a declared length counts bytes. */
