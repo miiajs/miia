@@ -38,8 +38,15 @@ const NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
 // Set-Cookie header injection.
 const ATTR_INJECTION_RE = /[\x00-\x1F\x7F;]/
 
-function capitalize(value: string): string {
-  return value.charAt(0).toUpperCase() + value.slice(1)
+const SAME_SITE: Record<string, string> = { strict: 'Strict', lax: 'Lax', none: 'None' }
+const PRIORITY: Record<string, string> = { low: 'Low', medium: 'Medium', high: 'High' }
+
+function attributeValue(attribute: string, table: Record<string, string>, value: unknown): string {
+  // `typeof` first: `Object.hasOwn()` turns `['none']` into the key `'none'`.
+  if (typeof value !== 'string' || !Object.hasOwn(table, value)) {
+    throw new TypeError(`Invalid cookie ${attribute}: ${JSON.stringify(value)}`)
+  }
+  return table[value]
 }
 
 /**
@@ -53,8 +60,9 @@ function capitalize(value: string): string {
  * @param options Cookie attributes. `maxAge` is in **seconds**.
  * @throws {TypeError} If `name` is not a valid token, `path`/`domain` contains
  *   CR/LF, `;`, or control characters, `maxAge` is not finite, `expires` is
- *   an invalid `Date`, `sameSite` is `'none'` with an explicit `secure: false`,
- *   or `partitioned` is set without a resolved `Secure`.
+ *   an invalid `Date`, `sameSite` or `priority` is not one of the values its
+ *   type lists, `sameSite` is `'none'` with an explicit `secure: false`, or
+ *   `partitioned` is set without a resolved `Secure`.
  */
 export function serializeCookie(name: string, value: string, options: CookieOptions = {}): string {
   if (!NAME_RE.test(name)) {
@@ -96,6 +104,8 @@ export function serializeCookie(name: string, value: string, options: CookieOpti
     str += '; HttpOnly'
   }
 
+  const sameSite = options.sameSite === undefined ? undefined : attributeValue('sameSite', SAME_SITE, options.sameSite)
+
   // Browsers reject SameSite=None cookies without Secure, so an explicit
   // `secure: false` here would silently produce a cookie the browser discards.
   if (options.sameSite === 'none' && options.secure === false) {
@@ -119,11 +129,11 @@ export function serializeCookie(name: string, value: string, options: CookieOpti
   }
 
   if (options.priority !== undefined) {
-    str += `; Priority=${capitalize(options.priority)}`
+    str += `; Priority=${attributeValue('priority', PRIORITY, options.priority)}`
   }
 
-  if (options.sameSite !== undefined) {
-    str += `; SameSite=${capitalize(options.sameSite)}`
+  if (sameSite !== undefined) {
+    str += `; SameSite=${sameSite}`
   }
 
   return str

@@ -262,7 +262,7 @@ Semantics to remember:
 - **Secure/SameSite:** `sameSite: 'none'` auto-enables `Secure`; `secure: false` + `'none'` throws `TypeError`, as does `partitioned` without a resolved `Secure`.
 - **Raw Response:** returning a native `Response` bypasses `ctx.res` - set cookies on it manually.
 - **Reads:** a write is NOT visible in the same request's `get()` (jar reflects only the incoming header). Parsing: auto-`decodeURIComponent` (raw fallback), first-wins on duplicates, null-proto cache for `get()`/`has()`, `getAll()` returns a plain-object snapshot.
-- **Validation:** `TypeError` on invalid RFC 6265 name, header-injection chars in `path`/`domain`, non-finite `maxAge`, invalid `expires`. `priority` is non-standard (Chromium); `partitioned` is CHIPS.
+- **Validation:** `TypeError` on invalid RFC 6265 name, header-injection chars in `path`/`domain`, non-finite `maxAge`, invalid `expires`, `sameSite`/`priority` outside their lists (lowercase literals only, checked with `typeof` and `Object.hasOwn`). `priority` is non-standard (Chromium); `partitioned` is CHIPS.
 
 ### Exceptions: HttpException hierarchy
 

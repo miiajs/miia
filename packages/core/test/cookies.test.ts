@@ -108,6 +108,57 @@ describe('serializeCookie', () => {
   it('throws on an invalid expires Date', () => {
     expect(() => serializeCookie('c', 'v', { expires: new Date(Number.NaN) })).toThrow(TypeError)
   })
+
+  it('serializes every listed sameSite and priority value', () => {
+    expect(serializeCookie('c', 'v', { sameSite: 'strict' })).toBe('c=v; SameSite=Strict')
+    expect(serializeCookie('c', 'v', { sameSite: 'lax' })).toBe('c=v; SameSite=Lax')
+    expect(serializeCookie('c', 'v', { sameSite: 'none' })).toBe('c=v; Secure; SameSite=None')
+    expect(serializeCookie('c', 'v', { priority: 'low' })).toBe('c=v; Priority=Low')
+    expect(serializeCookie('c', 'v', { priority: 'medium' })).toBe('c=v; Priority=Medium')
+    expect(serializeCookie('c', 'v', { priority: 'high' })).toBe('c=v; Priority=High')
+  })
+
+  it('throws on a sameSite or priority that carries more attributes', () => {
+    expect(() => serializeCookie('c', 'v', { sameSite: 'lax; Domain=evil.example' as never })).toThrow(
+      new TypeError('Invalid cookie sameSite: "lax; Domain=evil.example"'),
+    )
+    expect(() => serializeCookie('c', 'v', { priority: 'high; Domain=evil.example' as never })).toThrow(
+      new TypeError('Invalid cookie priority: "high; Domain=evil.example"'),
+    )
+  })
+
+  it('throws on a sameSite or priority in another case', () => {
+    expect(() => serializeCookie('c', 'v', { sameSite: 'Lax' as never })).toThrow(
+      new TypeError('Invalid cookie sameSite: "Lax"'),
+    )
+    expect(() => serializeCookie('c', 'v', { sameSite: 'NONE' as never })).toThrow(TypeError)
+    expect(() => serializeCookie('c', 'v', { priority: 'High' as never })).toThrow(TypeError)
+  })
+
+  it('throws on a sameSite or priority given as an array', () => {
+    expect(() => serializeCookie('c', 'v', { sameSite: ['none'] as never })).toThrow(
+      new TypeError('Invalid cookie sameSite: ["none"]'),
+    )
+    expect(() => serializeCookie('c', 'v', { priority: ['high'] as never })).toThrow(
+      new TypeError('Invalid cookie priority: ["high"]'),
+    )
+  })
+
+  it('throws on a sameSite or priority named after an Object.prototype member', () => {
+    for (const value of ['constructor', 'toString', '__proto__']) {
+      expect(() => serializeCookie('c', 'v', { sameSite: value as never })).toThrow(TypeError)
+      expect(() => serializeCookie('c', 'v', { priority: value as never })).toThrow(TypeError)
+    }
+  })
+
+  it('throws on a null sameSite or priority', () => {
+    expect(() => serializeCookie('c', 'v', { sameSite: null as never })).toThrow(
+      new TypeError('Invalid cookie sameSite: null'),
+    )
+    expect(() => serializeCookie('c', 'v', { priority: null as never })).toThrow(
+      new TypeError('Invalid cookie priority: null'),
+    )
+  })
 })
 
 describe('parseCookieHeader', () => {

@@ -93,7 +93,8 @@ describe('ResponseBuilder', () => {
 
   it('cookie() rejects a serialized cookie with a control character other than tab', () => {
     for (const char of UNWRITABLE) {
-      expect(() => new ResponseBuilder().cookie('sid', 'abc', { priority: `high${char}` as never })).toThrow(TypeError)
+      const expires = { getTime: () => 0, toUTCString: () => `x${char}` } as never
+      expect(() => new ResponseBuilder().cookie('sid', 'abc', { expires })).toThrow(TypeError)
     }
   })
 
