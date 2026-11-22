@@ -71,6 +71,7 @@
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import type { Socket } from 'node:net'
 import { finished } from 'node:stream'
 
 // ─── Symbols ─────────────────────────────────────────────────
@@ -556,10 +557,9 @@ function headersToObject(headers: Headers): Record<string, string | string[]> {
 
 /** Fast path: write cached response directly (writeHead + end). Fallback: streaming. */
 function sendResponse(nodeRes: ServerResponse, response: any): void | Promise<void> {
-  if (nodeRes.closed || nodeRes.writableEnded) return
-
   const cached = response[CACHE]
   if (cached) {
+    if (nodeRes.closed || nodeRes.writableEnded) return
     const [status, body, headers] = cached
     if (Array.isArray(headers)) {
       for (const [k, v] of headers as [string, string][]) nodeRes.appendHeader(k, v)
@@ -601,30 +601,84 @@ function safeSend(nodeRes: ServerResponse, response: any, logger: LoggerLike): v
   }
 }
 
-/** Streaming fallback: read body via ReadableStream reader loop */
+const closeWatchers = new WeakMap<Socket, Set<() => void>>()
+
+/**
+ * Runs `watcher` when the connection closes; the returned function takes it off. One listener per connection, however
+ * many responses it carries at once (pipelining).
+ */
+function onSocketClose(socket: Socket, watcher: () => void): () => void {
+  let watchers = closeWatchers.get(socket)
+  if (!watchers) {
+    const all = new Set<() => void>()
+    closeWatchers.set(socket, all)
+    socket.once('close', () => {
+      for (const run of all) run()
+    })
+    watchers = all
+  }
+  watchers.add(watcher)
+  return () => watchers.delete(watcher)
+}
+
+/**
+ * Streaming fallback: read body via ReadableStream reader loop, at the pace the client takes it. A body that does not go
+ * out whole - the client gone, a write that throws - has its source cancelled, so a producer (SSE) stops.
+ */
 async function sendFullResponse(nodeRes: ServerResponse, response: Response): Promise<void> {
-  if (nodeRes.closed || nodeRes.writableEnded) return
+  const body = response.body
+  // The connection, not the response: one queued behind another on it (pipelining) gets neither 'close' nor 'drain'
+  // when the client goes
+  const socket = nodeRes.req.socket
+  if (nodeRes.closed || nodeRes.writableEnded || socket.destroyed) {
+    body?.cancel().catch(() => {})
+    return
+  }
 
-  nodeRes.writeHead(response.status, headersToObject(response.headers))
+  try {
+    nodeRes.writeHead(response.status, headersToObject(response.headers))
+  } catch (error) {
+    body?.cancel().catch(() => {})
+    throw error
+  }
 
-  if (!response.body) {
+  if (!body) {
     nodeRes.end()
     return
   }
 
-  const reader = response.body.getReader()
+  const reader = body.getReader()
+  let gone = false
+  let wake: (() => void) | null = null
+  const unwatch = onSocketClose(socket, () => {
+    gone = true
+    reader.cancel().catch(() => {})
+    wake?.()
+  })
   let complete = false
   try {
     while (true) {
       const { done, value } = await reader.read()
-      if (done) break
-      if (nodeRes.closed || nodeRes.writableEnded) break
-      nodeRes.write(value)
+      // Our own cancel resolves the pending read with done: a client gone is not a body complete
+      if (done) {
+        complete = !gone
+        break
+      }
+      if (gone || nodeRes.destroyed || nodeRes.writableEnded) break
+      if (!nodeRes.write(value)) {
+        const drained = Promise.withResolvers<void>()
+        wake = drained.resolve
+        nodeRes.once('drain', drained.resolve)
+        await drained.promise
+        nodeRes.off('drain', drained.resolve)
+        wake = null
+      }
     }
-    complete = true
   } finally {
+    unwatch()
+    if (!complete) reader.cancel().catch(() => {})
     reader.releaseLock()
-    // Not ended: a body cut off by its source must not look complete
+    // Not ended: a body cut off by its source or its client must not look complete
     if (complete && !nodeRes.writableEnded) nodeRes.end()
   }
 }
