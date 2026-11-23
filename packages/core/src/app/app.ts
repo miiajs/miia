@@ -627,9 +627,10 @@ export class Miia {
   /**
    * The one place a result becomes the response, then the request scope ends. A body the handler or a
    * middleware already set is kept, under its own Content-Type, for GET and HEAD alike; HEAD never
-   * serializes the result, it only gets the Content-Type a GET would. Under 204, 205 or 304 there is no
-   * body at all: the result is not serialized, and a body set on `ctx.res` is dropped. A returned `ctx.res`
-   * is no result: the response is built from it.
+   * serializes the result, it only gets the Content-Type a GET would, and a stream set on `ctx.res` or the
+   * body of a returned Response is cancelled. Under 204, 205 or 304 there is no body at all: the result is
+   * not serialized, and a body set on `ctx.res` is dropped. A returned `ctx.res` is no result: the response
+   * is built from it.
    */
   private respond(result: unknown, ctx: Context, method: string): Response {
     const res = ctx.res
@@ -638,6 +639,7 @@ export class Miia {
     if (result != null && !res._modified && method !== 'HEAD' && !(result instanceof Response)) {
       response = new Response(JSON.stringify(result), JSON_RESPONSE_INIT)
     } else if (result instanceof Response) {
+      if (method === 'HEAD') cancelResponseBody(result)
       if (IS_DENO) assertWritableHeaders(result.headers)
       response = method === 'HEAD' ? new Response(null, { status: result.status, headers: result.headers }) : result
     } else if (isNullBodyStatus(res.getStatus())) {
@@ -647,8 +649,12 @@ export class Miia {
         if (method !== 'HEAD') sendJson(res, result)
         else if (!res.getHeaders().has('content-type')) res.header('Content-Type', 'application/json')
       }
-      response =
-        method === 'HEAD' ? new Response(null, { status: res.getStatus(), headers: res.getHeaders() }) : res.build()
+      if (method === 'HEAD') {
+        cancelBody(bodyOf(res))
+        response = new Response(null, { status: res.getStatus(), headers: res.getHeaders() })
+      } else {
+        response = res.build()
+      }
     }
     ctx._endScope()
     return response
@@ -724,6 +730,8 @@ export class Miia {
   }
 
   private handleError(error: unknown, ctx: Context): Response {
+    // Before the logger, which can throw, and the return for a ctx.res without headers, which stream() leaves
+    cancelBody(bodyOf(ctx.res))
     let httpError: HttpException
 
     if (error instanceof HttpException && isResponseStatus(error.statusCode)) {
@@ -887,12 +895,27 @@ function isNullBodyStatus(status: number): boolean {
   return status === 204 || status === 205 || status === 304
 }
 
+/** A body that is not sent: a stream is cancelled, so its producer stops. */
+function cancelBody(body: unknown): void {
+  if (body instanceof ReadableStream) body.cancel().catch(() => {})
+}
+
+/**
+ * The body of a returned Response that HEAD drops. Best effort: in the adapters' optimized mode `body` builds the real
+ * Response, which can refuse an init the light one took (a `statusText` that is not a ByteString).
+ */
+function cancelResponseBody(response: Response): void {
+  try {
+    cancelBody(response.body)
+  } catch {}
+}
+
 /** The response of a null body status: a body set on `ctx.res` is dropped with the headers that described it. */
 function withoutBody(res: ResponseBuilder): Response {
   const body = (res as unknown as { _body: BodyInit | null })._body
   const headers = headersOf(res)
   if (body !== null) {
-    if (body instanceof ReadableStream) body.cancel().catch(() => {})
+    cancelBody(body)
     if (headers !== null) for (const name of BODY_HEADERS_TO_STRIP) headers.delete(name)
   }
   return new Response(null, { status: res.getStatus(), headers: headers ?? undefined })
@@ -901,6 +924,11 @@ function withoutBody(res: ResponseBuilder): Response {
 /** Whether the handler or a middleware already gave the response a body - `_body` is private to ResponseBuilder. */
 function hasBody(res: ResponseBuilder): boolean {
   return (res as unknown as { _body: BodyInit | null })._body !== null
+}
+
+/** The body set so far - `_body` is private to ResponseBuilder. */
+function bodyOf(res: ResponseBuilder): BodyInit | null {
+  return (res as unknown as { _body: BodyInit | null })._body
 }
 
 /** The headers set so far, without creating them as `getHeaders()` would - `_headers` is private to ResponseBuilder. */

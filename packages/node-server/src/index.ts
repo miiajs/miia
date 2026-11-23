@@ -623,7 +623,8 @@ function onSocketClose(socket: Socket, watcher: () => void): () => void {
 
 /**
  * Streaming fallback: read body via ReadableStream reader loop, at the pace the client takes it. A body that does not go
- * out whole - the client gone, a write that throws - has its source cancelled, so a producer (SSE) stops.
+ * out whole - the client gone, a write that throws - has its source cancelled, so a producer (SSE) stops. A HEAD
+ * response gets its head only: node:http drops every write to it, so the body is cancelled unread.
  */
 async function sendFullResponse(nodeRes: ServerResponse, response: Response): Promise<void> {
   const body = response.body
@@ -643,6 +644,12 @@ async function sendFullResponse(nodeRes: ServerResponse, response: Response): Pr
   }
 
   if (!body) {
+    nodeRes.end()
+    return
+  }
+
+  if (nodeRes.req.method === 'HEAD') {
+    body.cancel().catch(() => {})
     nodeRes.end()
     return
   }

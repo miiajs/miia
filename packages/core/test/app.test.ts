@@ -43,6 +43,22 @@ async function request(
   return app.fetch(req)
 }
 
+/** A finite body read through `pull()`, which tells whether it was cancelled. */
+function trackedBody(text: string): { stream: ReadableStream<Uint8Array>; cancelled: () => boolean } {
+  let cancelled = false
+  let pulls = 0
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (pulls++ === 0) controller.enqueue(new TextEncoder().encode(text))
+      else controller.close()
+    },
+    cancel() {
+      cancelled = true
+    },
+  })
+  return { stream, cancelled: () => cancelled }
+}
+
 describe('Miia Application', () => {
   describe('basic routing', () => {
     it('should handle a simple GET route', async () => {
@@ -294,6 +310,40 @@ describe('Miia Application', () => {
           error: 'Internal Server Error',
           message: 'Internal Server Error',
         })
+      }
+    })
+
+    it('cancels a stream set on ctx.res before the error, and answers the error as without it', async () => {
+      const bodies: Record<string, ReturnType<typeof trackedBody>> = {}
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/bare')
+        bare(ctx: RequestContext) {
+          bodies.bare = trackedBody('x')
+          ctx.res.stream(bodies.bare.stream)
+          throw new BadRequestException('late')
+        }
+
+        @Get('/headed')
+        headed(ctx: RequestContext) {
+          bodies.headed = trackedBody('x')
+          ctx.res.header('X-Request-Id', 'req-1').stream(bodies.headed.stream)
+          throw new BadRequestException('late')
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M)
+      for (const path of ['bare', 'headed']) {
+        const res = await request(app, 'GET', `/${path}`)
+        expect(res.status).toBe(400)
+        expect(res.headers.get('content-type')).toBe('application/json')
+        expect(res.headers.get('x-request-id')).toBe(path === 'headed' ? 'req-1' : null)
+        expect(await res.json()).toEqual({ statusCode: 400, error: 'Bad Request', message: 'late' })
+        expect(bodies[path].cancelled()).toBe(true)
       }
     })
   })
@@ -966,6 +1016,58 @@ describe('Miia Application', () => {
       expect(res.status).toBe(200)
       expect(res.headers.get('content-type')).toBe('application/json')
       expect(await res.text()).toBe('')
+    })
+
+    it('cancels a stream set on ctx.res, answering with the status and headers a GET gets', async () => {
+      const bodies: ReturnType<typeof trackedBody>[] = []
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/events')
+        handler(ctx: RequestContext) {
+          const body = trackedBody('data: 1\n\n')
+          bodies.push(body)
+          ctx.res.status(202).header('Content-Type', 'text/event-stream').stream(body.stream)
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M)
+      const get = await request(app, 'GET', '/events')
+      expect(await get.text()).toBe('data: 1\n\n')
+      expect(bodies[0].cancelled()).toBe(false)
+
+      const head = await request(app, 'HEAD', '/events')
+      expect(head.status).toBe(202)
+      expect([...head.headers]).toEqual([...get.headers])
+      expect(await head.text()).toBe('')
+      expect(bodies[1].cancelled()).toBe(true)
+    })
+
+    it('cancels the body of a returned Response, keeping its headers', async () => {
+      let body: ReturnType<typeof trackedBody> | undefined
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/file')
+        handler(_ctx: RequestContext) {
+          body = trackedBody('abc')
+          return new Response(body.stream, { headers: { 'Content-Type': 'text/plain', 'X-Custom': 'yes' } })
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M)
+      const res = await request(app, 'HEAD', '/file')
+      expect(res.status).toBe(200)
+      expect(res.headers.get('content-type')).toBe('text/plain')
+      expect(res.headers.get('x-custom')).toBe('yes')
+      expect(await res.text()).toBe('')
+      expect(body?.cancelled()).toBe(true)
     })
   })
 

@@ -388,4 +388,58 @@ for (const mode of ['optimized', 'native'] as const) {
       assert.ok(!warnings.includes('MaxListenersExceededWarning'), warnings.join(' '))
     })
   })
+
+  describe(`${mode} mode: a streamed response to HEAD`, () => {
+    it('goes out without a body, its source cancelled unread, and the next request on the connection is answered', {
+      timeout: 5000,
+    }, async () => {
+      const chunk = 'abcdefgh'.repeat(128)
+      const chunks = 64
+      const total = chunk.length * chunks
+      const sources: { method: string; pulls: () => number; cancelled: () => boolean }[] = []
+      const { port, errors } = await start(mode, (req) => {
+        let pulls = 0
+        const source = tracked({
+          pull(controller) {
+            if (pulls++ === chunks) return controller.close()
+            controller.enqueue(encoder.encode(chunk))
+          },
+        })
+        sources.push({ method: req.method, pulls: () => pulls, cancelled: source.cancelled })
+        return new Response(source.stream, { headers: { 'content-length': String(total) } })
+      })
+      const socket = await connect(port)
+      const conn = listen(socket)
+      socket.write('HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\nGET / HTTP/1.1\r\nHost: localhost\r\n\r\n')
+      const bodyStart = () => {
+        const received = conn.received()
+        const first = received.indexOf('\r\n\r\n')
+        const second = first === -1 ? -1 : received.indexOf('\r\n\r\n', first + 4)
+        return second === -1 ? -1 : second + 4
+      }
+      assert.ok(
+        await waitFor(() => bodyStart() !== -1 && conn.received().length - bodyStart() >= total, 2000),
+        `the GET was not answered whole: ${conn.received().slice(0, 300)}`,
+      )
+      const received = conn.received()
+      const head = headOf(received)
+      assert.equal(head[0], 'http/1.1 200 ok')
+      assert.ok(head.includes(`content-length: ${total}`), head.join(' | '))
+      // The GET's status line right after the blank line of the HEAD answer: no body bytes in between
+      const next = received.indexOf('\r\n\r\n') + 4
+      assert.ok(received.startsWith('HTTP/1.1 200 OK\r\n', next), received.slice(next, next + 100))
+      assert.equal(received.length - bodyStart(), total)
+      assert.ok(received.endsWith(chunk), 'the GET body is not the source')
+
+      assert.deepEqual(
+        sources.map((source) => source.method),
+        ['HEAD', 'GET'],
+      )
+      assert.ok(await waitFor(sources[0].cancelled, 1000), 'the HEAD source was not cancelled')
+      // A stream pulls once on its own when it is made; a read to the end takes every chunk and the close
+      assert.ok(sources[0].pulls() <= 2, `the HEAD source was pulled ${sources[0].pulls()} times`)
+      assert.equal(sources[1].cancelled(), false)
+      assert.deepEqual(errors, [])
+    })
+  })
 }
