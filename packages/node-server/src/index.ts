@@ -70,7 +70,7 @@
  *   which may break a still-running first adapter.
  */
 
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createServer, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
 import { finished } from 'node:stream'
 
@@ -539,10 +539,17 @@ Object.setPrototypeOf(LightResponse.prototype, GlobalResponse.prototype)
 
 // ─── Response Writer ─────────────────────────────────────────
 
-/** Convert Headers to plain object, preserving duplicate keys (e.g. Set-Cookie) as arrays. */
+/** A declared Content-Length taken as one: digits only, as uws-server takes it. */
+const DECLARED_LENGTH = /^\d{1,15}$/
+
+/**
+ * Convert Headers to plain object, preserving duplicate keys (e.g. Set-Cookie) as arrays. Transfer-Encoding is left out:
+ * the adapter frames the body itself.
+ */
 function headersToObject(headers: Headers): Record<string, string | string[]> {
   const result: Record<string, string | string[]> = {}
   headers.forEach((value, key) => {
+    if (key === 'transfer-encoding') return
     const existing = result[key]
     if (existing === undefined) {
       result[key] = value
@@ -555,40 +562,76 @@ function headersToObject(headers: Headers): Record<string, string | string[]> {
   return result
 }
 
-/** Fast path: write cached response directly (writeHead + end). Fallback: streaming. */
+/**
+ * Fast path: write cached response directly (writeHead + end). Fallback: streaming.
+ *
+ * The body goes out under its own length whatever the headers declare. Transfer-Encoding is skipped while the headers
+ * are copied, not removed after: `removeHeader('transfer-encoding')` leaves a response without a Content-Length no
+ * framing at all, so node:http closes the connection after it.
+ */
 function sendResponse(nodeRes: ServerResponse, response: any): void | Promise<void> {
   const cached = response[CACHE]
   if (cached) {
     if (nodeRes.closed || nodeRes.writableEnded) return
     const [status, body, headers] = cached
+    let declared: string | undefined
     if (Array.isArray(headers)) {
-      for (const [k, v] of headers as [string, string][]) nodeRes.appendHeader(k, v)
-      if (body !== null && !nodeRes.hasHeader('content-length')) {
-        nodeRes.setHeader('Content-Length', typeof body === 'string' ? Buffer.byteLength(body) : body.byteLength)
+      for (const [k, v] of headers as [string, string][]) {
+        if (k.length === 14 && k.toLowerCase() === 'content-length') {
+          declared = declared === undefined ? v : `${declared}, ${v}`
+        } else if (k.length !== 17 || k.toLowerCase() !== 'transfer-encoding') nodeRes.appendHeader(k, v)
       }
+      const length = cachedLength(nodeRes, status, body, declared)
+      if (length !== undefined) nodeRes.setHeader('Content-Length', length)
       nodeRes.writeHead(status)
     } else if (headers instanceof Headers || !headers) {
       // Fast path: Headers Web API normalizes keys to lowercase, so
       // single hash lookup is correct - case-ambiguity impossible.
-      const headerObj = headers ? headersToObject(headers) : {}
-      if (body !== null && !headerObj['content-length']) {
-        headerObj['Content-Length'] = typeof body === 'string' ? Buffer.byteLength(body) : body.byteLength
-      }
+      const headerObj: OutgoingHttpHeaders = headers ? headersToObject(headers) : {}
+      declared = headerObj['content-length'] as string | undefined
+      const length = cachedLength(nodeRes, status, body, declared)
+      // Under the declared name, so it stays one length line
+      if (length !== undefined) headerObj[declared === undefined ? 'Content-Length' : 'content-length'] = length
+      else if (declared !== undefined) delete headerObj['content-length']
       nodeRes.writeHead(status, headerObj)
     } else {
-      // Plain object: case-sensitive in JS. Use Node setHeader API for
-      // case-insensitive correctness (avoids overwriting user's
-      // 'CONTENT-LENGTH', 'Content-length' etc.).
-      for (const k in headers) nodeRes.setHeader(k, headers[k])
-      if (body !== null && !nodeRes.hasHeader('content-length')) {
-        nodeRes.setHeader('Content-Length', typeof body === 'string' ? Buffer.byteLength(body) : body.byteLength)
+      // Plain object: case-sensitive in JS, so the two framing names are
+      // matched in any case and the rest goes through Node's setHeader,
+      // which is case-insensitive.
+      for (const k in headers) {
+        if (k.length === 14 && k.toLowerCase() === 'content-length') {
+          declared = declared === undefined ? headers[k] : `${declared}, ${headers[k]}`
+        } else if (k.length !== 17 || k.toLowerCase() !== 'transfer-encoding') nodeRes.setHeader(k, headers[k])
       }
+      const length = cachedLength(nodeRes, status, body, declared)
+      if (length !== undefined) nodeRes.setHeader('Content-Length', length)
       nodeRes.writeHead(status)
     }
     nodeRes.end(body)
     return
   }
   return sendFullResponse(nodeRes, response)
+}
+
+/**
+ * The Content-Length of a cached response: the body's own - 0 for a null body that declared one, none on a 204. A
+ * declared one goes out only where no body does - a HEAD answer, a 304 - and only a valid one; `undefined` leaves the
+ * framing of an empty body to node:http.
+ */
+function cachedLength(
+  nodeRes: ServerResponse,
+  status: number,
+  body: string | Uint8Array | null,
+  declared: string | undefined,
+): number | string | undefined {
+  if (declared !== undefined) {
+    if (status === 304 || nodeRes.req.method === 'HEAD') {
+      if (DECLARED_LENGTH.test(declared)) return declared
+    } else if (body === null) {
+      return status === 204 || status < 200 ? undefined : 0
+    }
+  }
+  return body === null ? undefined : typeof body === 'string' ? Buffer.byteLength(body) : body.byteLength
 }
 
 /** A throw while the response is written must not escape: on the async path nothing would catch it. */
@@ -625,6 +668,10 @@ function onSocketClose(socket: Socket, watcher: () => void): () => void {
  * Streaming fallback: read body via ReadableStream reader loop, at the pace the client takes it. A body that does not go
  * out whole - the client gone, a write that throws - has its source cancelled, so a producer (SSE) stops. A HEAD
  * response gets its head only: node:http drops every write to it, so the body is cancelled unread.
+ *
+ * A declared Content-Length is counted against, as uws-server's streamFixed() does: the chunk that completes the body
+ * is held until the source ends, so a source that turns out longer or shorter throws before the response is ended -
+ * the caller closes the connection - and a complete body goes out with its last chunk.
  */
 async function sendFullResponse(nodeRes: ServerResponse, response: Response): Promise<void> {
   const body = response.body
@@ -636,8 +683,22 @@ async function sendFullResponse(nodeRes: ServerResponse, response: Response): Pr
     return
   }
 
+  let total = -1
   try {
-    nodeRes.writeHead(response.status, headersToObject(response.headers))
+    const headers = headersToObject(response.headers)
+    const declared = headers['content-length'] as string | undefined
+    if (declared !== undefined) {
+      if (body !== null || response.status === 304 || nodeRes.req.method === 'HEAD') {
+        if (DECLARED_LENGTH.test(declared)) total = Number(declared)
+        else delete headers['content-length']
+      } else if (response.status === 204 || response.status < 200) {
+        delete headers['content-length']
+      } else {
+        // A null body's own length, as the cached path writes it
+        headers['content-length'] = '0'
+      }
+    }
+    nodeRes.writeHead(response.status, headers)
   } catch (error) {
     body?.cancel().catch(() => {})
     throw error
@@ -663,15 +724,32 @@ async function sendFullResponse(nodeRes: ServerResponse, response: Response): Pr
     wake?.()
   })
   let complete = false
+  let sent = 0
+  let last: Uint8Array | string | null = null
   try {
     while (true) {
       const { done, value } = await reader.read()
-      // Our own cancel resolves the pending read with done: a client gone is not a body complete
+      // Our own cancel resolves the pending read with done: a client gone is not a body complete, nor a short one
       if (done) {
         complete = !gone
+        if (complete && sent < total) {
+          complete = false
+          throw lengthMismatch(total, sent)
+        }
         break
       }
       if (gone || nodeRes.destroyed || nodeRes.writableEnded) break
+      if (total >= 0) {
+        const chunk: Uint8Array | string = value
+        const size = typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.byteLength
+        if (size === 0) continue
+        if (sent + size > total) throw lengthMismatch(total, sent + size)
+        sent += size
+        if (sent === total) {
+          last = chunk
+          continue
+        }
+      }
       if (!nodeRes.write(value)) {
         const drained = Promise.withResolvers<void>()
         wake = drained.resolve
@@ -686,8 +764,20 @@ async function sendFullResponse(nodeRes: ServerResponse, response: Response): Pr
     if (!complete) reader.cancel().catch(() => {})
     reader.releaseLock()
     // Not ended: a body cut off by its source or its client must not look complete
-    if (complete && !nodeRes.writableEnded) nodeRes.end()
+    if (complete && !nodeRes.writableEnded) {
+      if (last === null) nodeRes.end()
+      else nodeRes.end(last)
+    }
   }
+}
+
+/** A streamed body that turned out longer or shorter than the Content-Length its response declared. */
+function lengthMismatch(declared: number, seen: number): Error {
+  return new Error(
+    seen > declared
+      ? `Response body is longer than its Content-Length of ${declared}: at least ${seen} bytes`
+      : `Response body is shorter than its Content-Length of ${declared}: ${seen} bytes`,
+  )
 }
 
 /**
@@ -719,8 +809,13 @@ function sendError(nodeRes: ServerResponse, error: unknown, logger: LoggerLike, 
     nodeRes.setHeader('Connection', 'close')
     nodeRes.statusMessage = 'Internal Server Error'
   }
-  nodeRes.writeHead(500, { 'Content-Type': 'application/json' })
-  nodeRes.end(JSON.stringify({ statusCode: 500, error: 'Internal Server Error', message: 'Internal Server Error' }))
+  const body = JSON.stringify({ statusCode: 500, error: 'Internal Server Error', message: 'Internal Server Error' })
+  // Its own length, or node:http may send the one a writeHead() that threw on a later header left behind; none after a
+  // writeHead(204 | 304), which leaves the 500 no body to measure
+  const headers: OutgoingHttpHeaders = { 'Content-Type': 'application/json' }
+  if (nodeRes.statusCode !== 204 && nodeRes.statusCode !== 304) headers['Content-Length'] = Buffer.byteLength(body)
+  nodeRes.writeHead(500, headers)
+  nodeRes.end(body)
 }
 
 /**
