@@ -1,0 +1,284 @@
+import { afterEach, describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import * as http from 'node:http'
+import * as net from 'node:net'
+import type { AddressInfo } from 'node:net'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { gzipSync } from 'node:zlib'
+import { Miia } from '@miiajs/core'
+import { type ServerHandle, serve } from '../dist/index.js'
+
+// Runs on Node (`bun run test:node-server`): in optimized mode `Response` is the adapter's LightResponse while a server
+// is up, so what `fetch()` and `clone()` return is a response of the platform's class. The upstream is a node:http
+// server; one it never stops writing to shows whether the body of a passed-on `fetch()` is cancelled.
+
+// The platform's class, before any serve() replaces the global
+const Real = globalThis.Response
+
+const handles = new Set<ServerHandle>()
+const apps = new Set<Miia>()
+const upstreams = new Set<http.Server>()
+const sockets = new Set<net.Socket>()
+
+afterEach(async () => {
+  for (const socket of sockets) socket.destroy()
+  sockets.clear()
+  const running = [...apps]
+  apps.clear()
+  const open = [...handles]
+  handles.clear()
+  await Promise.all([...running.map((app) => app.destroy()), ...open.map((handle) => handle.close())])
+  for (const upstream of upstreams) {
+    upstream.closeAllConnections()
+    upstream.close()
+  }
+  upstreams.clear()
+})
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address() as AddressInfo
+      server.close(() => resolve(port))
+    })
+  })
+}
+
+async function waitFor(check: () => boolean, ms: number): Promise<boolean> {
+  const started = Date.now()
+  while (!check() && Date.now() - started < ms) await sleep(5)
+  return check()
+}
+
+const DECODED = 'HELLO-'.repeat(20)
+const GZIPPED = gzipSync(DECODED)
+
+interface Upstream {
+  url: string
+  /** Requests to `/endless` so far, and how many of their connections have closed. */
+  endless: { started: number; closed: number }
+}
+
+async function startUpstream(): Promise<Upstream> {
+  const endless = { started: 0, closed: 0 }
+  const server = http.createServer((req, res) => {
+    if (req.url === '/plain') {
+      res.writeHead(201, { 'content-type': 'text/plain', 'set-cookie': ['a=1; Path=/', 'b=2; Path=/'] })
+      res.end('from upstream')
+    } else if (req.url === '/endless') {
+      endless.started++
+      res.writeHead(203, { 'content-type': 'text/event-stream' })
+      const timer = setInterval(() => res.write('tick\n'), 20)
+      res.on('close', () => {
+        clearInterval(timer)
+        endless.closed++
+      })
+    } else if (req.url === '/gzip') {
+      res.writeHead(200, { 'content-type': 'text/plain', 'content-encoding': 'gzip', 'content-length': GZIPPED.length })
+      res.end(GZIPPED)
+    } else {
+      res.writeHead(404)
+      res.end()
+    }
+  })
+  upstreams.add(server)
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+  return { url: `http://127.0.0.1:${port}`, endless }
+}
+
+async function startApp(setup: (app: Miia) => void): Promise<{ port: number; errors: string[] }> {
+  const app = new Miia({ logger: false, shutdownHooks: false })
+  setup(app)
+  const port = await freePort()
+  const errors: string[] = []
+  const logger = {
+    error(message: string, trace?: string) {
+      errors.push(`${message}: ${trace}`)
+    },
+  }
+  await app.listen(port, '127.0.0.1', (options) => serve({ ...options, mode: 'optimized', logger }))
+  apps.add(app)
+  return { port, errors }
+}
+
+function request(
+  port: number,
+  method: string,
+  path: string,
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method, path, agent: false }, (res) => {
+      let body = ''
+      res.setEncoding('latin1')
+      res.on('data', (chunk: string) => {
+        body += chunk
+      })
+      res.on('end', () => resolve({ status: res.statusCode!, headers: res.headers, body }))
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+    req.end()
+  })
+}
+
+/** A request on its own connection; what came back once the connection closed, or `ms` ran out. */
+async function exchange(port: number, path: string, ms = 2000): Promise<{ received: string; closed: boolean }> {
+  const socket = net.connect(port, '127.0.0.1')
+  sockets.add(socket)
+  socket.on('error', () => {})
+  await once(socket, 'connect')
+  let received = ''
+  let closed = false
+  socket.setEncoding('latin1')
+  socket.on('data', (chunk: string) => {
+    received += chunk
+  })
+  socket.on('close', () => {
+    closed = true
+  })
+  socket.write(`GET ${path} HTTP/1.1\r\nHost: localhost\r\n\r\n`)
+  await waitFor(() => closed, ms)
+  return { received, closed }
+}
+
+/** Whether `received` holds a whole response: a head and the body its framing declares. */
+function isComplete(received: string): boolean {
+  const end = received.indexOf('\r\n\r\n')
+  if (end === -1) return false
+  const head = received.slice(0, end).toLowerCase()
+  const body = received.slice(end + 4)
+  const length = /\r\ncontent-length: *(\d+)/.exec(head)
+  if (length) return body.length >= Number(length[1])
+  if (/\r\ntransfer-encoding: *chunked/.test(head)) return /(^|\r\n)0\r\n\r\n$/.test(body)
+  return false
+}
+
+describe('optimized mode: a response of the platform class returned through core', () => {
+  it('fetch(): the upstream status, headers, both Set-Cookie lines and body', async () => {
+    const upstream = await startUpstream()
+    const { port } = await startApp((app) => app.addRoute('GET', '/proxy', () => fetch(`${upstream.url}/plain`)))
+    const res = await request(port, 'GET', '/proxy')
+    assert.deepEqual(
+      { status: res.status, type: res.headers['content-type'], cookies: res.headers['set-cookie'], body: res.body },
+      { status: 201, type: 'text/plain', cookies: ['a=1; Path=/', 'b=2; Path=/'], body: 'from upstream' },
+    )
+  })
+
+  it('clone(): its status and body', async () => {
+    const { port } = await startApp((app) =>
+      app.addRoute('GET', '/clone', () => new Response('cloned body', { status: 202 }).clone()),
+    )
+    const res = await request(port, 'GET', '/clone')
+    assert.deepEqual({ status: res.status, body: res.body }, { status: 202, body: 'cloned body' })
+  })
+
+  it('HEAD of fetch() from an upstream that never ends: its status and type, no body, the upstream closed', async () => {
+    const upstream = await startUpstream()
+    const { port } = await startApp((app) => app.addRoute('GET', '/endless', () => fetch(`${upstream.url}/endless`)))
+    const res = await request(port, 'HEAD', '/endless')
+    await waitFor(() => upstream.endless.closed === 1, 2000)
+    assert.deepEqual(
+      { status: res.status, type: res.headers['content-type'], body: res.body, upstream: upstream.endless },
+      { status: 203, type: 'text/event-stream', body: '', upstream: { started: 1, closed: 1 } },
+    )
+  })
+
+  it('a client gone mid-stream from an upstream that never ends: the upstream closed', async () => {
+    const upstream = await startUpstream()
+    const { port } = await startApp((app) => app.addRoute('GET', '/endless', () => fetch(`${upstream.url}/endless`)))
+    const socket = net.connect(port, '127.0.0.1')
+    sockets.add(socket)
+    socket.on('error', () => {})
+    await once(socket, 'connect')
+    let received = ''
+    socket.setEncoding('latin1')
+    socket.on('data', (chunk: string) => {
+      received += chunk
+    })
+    socket.write('GET /endless HTTP/1.1\r\nHost: localhost\r\n\r\n')
+    await waitFor(() => received.includes('tick'), 2000)
+    socket.destroy()
+    await waitFor(() => upstream.endless.closed === 1, 2000)
+    assert.deepEqual(
+      { streamed: received.includes('tick'), upstream: upstream.endless },
+      { streamed: true, upstream: { started: 1, closed: 1 } },
+    )
+  })
+
+  it('a gzip upstream passed on as it is: cut off, the connection closed and the length mismatch logged', async () => {
+    const upstream = await startUpstream()
+    const { port, errors } = await startApp((app) => app.addRoute('GET', '/gzip', () => fetch(`${upstream.url}/gzip`)))
+    const { received, closed } = await exchange(port, '/gzip')
+    assert.deepEqual({ complete: isComplete(received), closed }, { complete: false, closed: true }, received)
+    assert.equal(errors.length, 1, errors.join('\n'))
+    assert.match(errors[0], new RegExp(`longer than its Content-Length of ${GZIPPED.length}\\b`))
+  })
+
+  it('a gzip upstream passed on without its encoding and length: the decoded body', async () => {
+    const upstream = await startUpstream()
+    const { port, errors } = await startApp((app) =>
+      app.addRoute('GET', '/gzip', async () => {
+        const up = await fetch(`${upstream.url}/gzip`)
+        const headers = new Headers(up.headers)
+        headers.delete('content-encoding')
+        headers.delete('content-length')
+        return new Response(up.body, { status: up.status, headers })
+      }),
+    )
+    const res = await request(port, 'GET', '/gzip')
+    assert.deepEqual(
+      { status: res.status, encoding: res.headers['content-encoding'], body: res.body },
+      { status: 200, encoding: undefined, body: DECODED },
+    )
+    assert.deepEqual(errors, [])
+  })
+})
+
+describe('optimized mode: instanceof Response', () => {
+  it('holds for the platform responses and the adapter ones, not for anything else, until close()', async () => {
+    const port = await freePort()
+    const handle = await serve({ port, hostname: '127.0.0.1', fetch: () => new Response('served') })
+    handles.add(handle)
+    assert.notEqual(globalThis.Response, Real)
+
+    const real = new Real('real')
+    const light = new Response('light')
+    const cloned = light.clone()
+    const fetched = await fetch(`http://127.0.0.1:${port}/`)
+    assert.equal(await fetched.text(), 'served')
+    const instances: [string, unknown][] = [
+      ['a real response', real],
+      ['a cloned response', cloned],
+      ['a fetched response', fetched],
+      ['a light response', light],
+    ]
+    for (const [name, value] of instances) assert.ok(value instanceof Response, name)
+
+    const others: [string, unknown][] = [
+      ['{}', {}],
+      ['null', null],
+      ['undefined', undefined],
+      ['a number', 0],
+      ['a string', 'response'],
+      ['a symbol', Symbol('response')],
+      ['a function', () => {}],
+      ['a null-prototype object', Object.create(null)],
+    ]
+    for (const [name, value] of others) assert.ok(!(value instanceof Response), name)
+
+    class Sub extends Response {}
+    const sub = new Sub('sub')
+    assert.ok(!(real instanceof Sub), 'a subclass claims a real response')
+    assert.ok(!(fetched instanceof Sub), 'a subclass claims a fetched response')
+    assert.ok(sub instanceof Sub)
+    assert.ok(sub instanceof Response)
+
+    handles.delete(handle)
+    await handle.close()
+    assert.equal(globalThis.Response, Real)
+  })
+})

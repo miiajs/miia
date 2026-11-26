@@ -50,21 +50,25 @@
  * ## Global Override
  *
  * `serve()` in optimized mode replaces `globalThis.Response` with
- * LightResponse; `close()` restores the original. LightResponse prototype
- * chain is set via `Object.setPrototypeOf` so `instanceof Response` checks pass.
+ * LightResponse; `close()` restores the original. LightResponse has the real
+ * class in its prototype chain (`Object.setPrototypeOf`), and its
+ * `Symbol.hasInstance` takes a real Response too - what `fetch()` and `clone()`
+ * return - so `instanceof Response` holds for both kinds. A real one has no
+ * cached tuple and goes out through `sendFullResponse()`, as in native mode.
  *
  * ## Native Mode
  *
  * `serve({ mode: 'native' })` disables all optimizations - uses real
  * `new Request()` / `new Response()`, no global overrides, no proxies.
- * Slower but fully spec-compliant and safe for environments with multiple
- * frameworks or strict `instanceof` checks. A request `new Request()` refuses
- * is answered by the adapter: `TRACE` with 501, anything else with 400.
+ * Slower but fully spec-compliant: every Response is the platform's own
+ * object, and several frameworks can share the process. A request
+ * `new Request()` refuses is answered by the adapter: `TRACE` with 501,
+ * anything else with 400.
  *
  * ## Known Limitations (optimized mode)
  *
- * - `clone()` returns a GlobalResponse, not LightResponse - `instanceof`
- *    after clone may behave differently.
+ * - `clone()` returns a GlobalResponse, not LightResponse - `instanceof
+ *   Response` holds for it, its `constructor` is not the global `Response`.
  * - `formData()` creates a real GlobalRequest (Content-Type boundary parsing).
  * - Multiple adapter instances: second `close()` restores GlobalResponse,
  *   which may break a still-running first adapter.
@@ -426,6 +430,7 @@ function createRequestProxy(
 
 const GlobalRequest = globalThis.Request
 const GlobalResponse = globalThis.Response
+const ordinaryHasInstance = Function.prototype[Symbol.hasInstance]
 
 /** The status a real Response takes: 200 to 599, a fraction cut off. */
 function responseStatus(init: ResponseInit | undefined): number {
@@ -530,6 +535,12 @@ class LightResponse {
 
   static error(): InstanceType<typeof GlobalResponse> {
     return new GlobalResponse(null, { status: 0 })
+  }
+
+  // A real response (fetch(), clone()) has no LightResponse in its chain, a light one has GlobalResponse in its own:
+  // one check against the real class covers both. A subclass keeps the ordinary check, so it claims no real response.
+  static [Symbol.hasInstance](value: unknown): boolean {
+    return this === LightResponse ? value instanceof GlobalResponse : ordinaryHasInstance.call(this, value)
   }
 }
 
@@ -1196,7 +1207,7 @@ function createOptimizedListener(
 // ─── Native Listener ─────────────────────────────────────────
 //
 // Standard Web API Request/Response. No global overrides, no proxies.
-// Compatible with any code that relies on instanceof checks.
+// Every Response is the platform's own object.
 
 function createNativeListener(
   handler: (req: Request) => Response | Promise<Response>,

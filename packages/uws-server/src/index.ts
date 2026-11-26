@@ -30,7 +30,9 @@ import type { HttpResponse, us_listen_socket } from 'uWebSockets.js'
  *
  * - **native** - standard Web API Request/Response objects,
  *   no proxies, no global overrides, full spec compliance.
- *   Safe for strict instanceof checks.
+ *   Every Response is the platform's own object; in optimized mode
+ *   `instanceof Response` holds for LightResponse and for the platform's
+ *   own (`fetch()`, `clone()`), which go out through the uncached path.
  *
  * After res.onAborted() fires, calling any method on res is undefined
  * behavior - every res.cork/write/end call is guarded by an `aborted` flag.
@@ -40,7 +42,8 @@ import type { HttpResponse, us_listen_socket } from 'uWebSockets.js'
  * - Body can only be consumed once (matches Web API spec).
  * - Ending the response disposes an unread request body - the stream is
  *   errored, so a body read that was started and never awaited rejects.
- * - clone() returns a GlobalResponse, not LightResponse.
+ * - clone() returns a GlobalResponse, not LightResponse - `instanceof
+ *   Response` holds for it, its `constructor` is not the global `Response`.
  * - Multiple serve instances: second close() restores GlobalResponse,
  *   which may break a still-running first instance.
  */
@@ -388,6 +391,7 @@ function createRequestProxy(
 // created. Adapter reads CACHE directly for cork + end.
 
 const GlobalResponse = globalThis.Response
+const ordinaryHasInstance = Function.prototype[Symbol.hasInstance]
 
 /** The status a real Response takes: 200 to 599, a fraction cut off. */
 function responseStatus(init: ResponseInit | undefined): number {
@@ -504,6 +508,12 @@ class LightResponse {
 
   static error(): InstanceType<typeof GlobalResponse> {
     return new GlobalResponse(null, { status: 0 })
+  }
+
+  // A real response (fetch(), clone()) has no LightResponse in its chain, a light one has GlobalResponse in its own:
+  // one check against the real class covers both. A subclass keeps the ordinary check, so it claims no real response.
+  static [Symbol.hasInstance](value: unknown): boolean {
+    return this === LightResponse ? value instanceof GlobalResponse : ordinaryHasInstance.call(this, value)
   }
 }
 
@@ -891,14 +901,21 @@ export const serve = async ({
         return
       }
 
-      // No body (e.g. native mode 204), or one the answer must not carry - the stream is not read
+      const status = response.status
       const body = response.body
-      if (!body || bodiless(method, response.status)) {
+      // A status no status line can carry - the 0 of Response.error() - gets the 500 instead
+      if (!(Number.isInteger(status) && status >= 100 && status <= 999)) {
+        body?.cancel().catch(() => {})
+        throw new RangeError(`Cannot write response status ${status}: a status line takes an integer from 100 to 999`)
+      }
+
+      // No body (e.g. native mode 204), or one the answer must not carry - the stream is not read
+      if (!body || bodiless(method, status)) {
         body?.cancel().catch(() => {})
         releaseBody()
         res.cork(() => {
-          res.writeStatus(`${response.status}`)
-          endEmpty(response.status, writeHeaders(res, response.headers))
+          res.writeStatus(`${status}`)
+          endEmpty(status, writeHeaders(res, response.headers))
         })
         finish()
         return
@@ -906,13 +923,13 @@ export const serve = async ({
 
       // Streaming fallback (SSE, large files)
       if (aborted) return
-      return streamBody(response).finally(finish)
+      return streamBody(response, status).finally(finish)
     }
 
-    const streamBody = async (response: Response) => {
+    const streamBody = async (response: Response, status: number) => {
       let length = -1
       res.cork(() => {
-        res.writeStatus(`${response.status}`)
+        res.writeStatus(`${status}`)
         length = writeHeaders(res, response.headers)
       })
       if (length >= 0) return streamFixed(response.body!, length)
