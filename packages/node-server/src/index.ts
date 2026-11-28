@@ -486,7 +486,7 @@ class LightResponse {
     return this.#getReal().headers
   }
   get body() {
-    return this.#getReal().body
+    return this.#body === null ? null : this.#getReal().body
   }
   get bodyUsed() {
     return this.#real?.bodyUsed ?? false
@@ -524,8 +524,9 @@ class LightResponse {
 
   static json(data: any, init?: ResponseInit): LightResponse {
     const body = JSON.stringify(data)
+    if (body === undefined) throw new TypeError('Value is not JSON serializable')
     const headers = init?.headers ? new Headers(init.headers) : new Headers()
-    headers.set('content-type', 'application/json')
+    if (!headers.has('content-type')) headers.set('content-type', 'application/json')
     return new LightResponse(body, { ...init, headers })
   }
 

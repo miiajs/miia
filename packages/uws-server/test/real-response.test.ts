@@ -294,6 +294,74 @@ describe('optimized mode: instanceof Response', () => {
   })
 })
 
+describe('optimized mode: Response.json() and a null body as the platform has them', () => {
+  it('Response.json() keeps a Content-Type the caller set, and it goes out with it', async () => {
+    const port = await freePort()
+    const handle = await serve({
+      port,
+      hostname: '127.0.0.1',
+      fetch: () => Response.json({ a: 1 }, { headers: { 'content-type': 'application/vnd.api+json' } }),
+    })
+    handles.add(handle)
+    assert.notEqual(globalThis.Response, Real)
+
+    assert.equal(Response.json({ a: 1 }).headers.get('content-type'), 'application/json')
+    const inits: [string, ResponseInit | undefined][] = [
+      ['no init', undefined],
+      ['no headers', { status: 201 }],
+      ['other headers only', { headers: [['x-a', '1']] }],
+      ['a vendor type', { headers: { 'content-type': 'application/vnd.api+json' } }],
+      ['another case', { headers: { 'Content-Type': 'text/plain' } }],
+      ['a Headers object', { headers: new Headers({ 'content-type': 'application/problem+json' }) }],
+      ['an empty type', { headers: { 'content-type': '' } }],
+    ]
+    for (const [name, init] of inits) {
+      const expected = Real.json({ a: 1 }, init).headers.get('content-type')
+      assert.equal(Response.json({ a: 1 }, init).headers.get('content-type'), expected, name)
+    }
+
+    const res = await request(port, 'GET', '/')
+    assert.deepEqual(
+      { status: res.status, type: res.headers['content-type'], body: res.body },
+      { status: 200, type: 'application/vnd.api+json', body: '{"a":1}' },
+    )
+  })
+
+  it('Response.json() of a value JSON cannot hold throws a TypeError', async () => {
+    const port = await freePort()
+    handles.add(await serve({ port, hostname: '127.0.0.1', fetch: () => new Response('ok') }))
+    assert.notEqual(globalThis.Response, Real)
+    const values: [string, unknown][] = [
+      ['undefined', undefined],
+      ['a function', () => {}],
+      ['a symbol', Symbol('x')],
+    ]
+    for (const [name, value] of values) {
+      assert.throws(() => Real.json(value), TypeError, `the platform, ${name}`)
+      assert.throws(() => Response.json(value), TypeError, name)
+    }
+  })
+
+  it('a null body is null, and GET and HEAD of a response with one are answered', async () => {
+    const { port } = await startApp((app) =>
+      app.addRoute('GET', '/empty', () => new Response(null, { headers: { 'x-empty': '1' } })),
+    )
+    assert.equal(new Response(null).body, null)
+    assert.equal(new Response().body, null)
+    assert.equal(new Response(undefined, { status: 204 }).body, null)
+    assert.equal(Response.redirect('/elsewhere').body, null)
+    assert.ok(new Response('x').body instanceof ReadableStream)
+    for (const method of ['GET', 'HEAD']) {
+      const res = await request(port, method, '/empty')
+      assert.deepEqual(
+        { status: res.status, header: res.headers['x-empty'], body: res.body },
+        { status: 200, header: '1', body: '' },
+        method,
+      )
+    }
+  })
+})
+
 describe('a status uws-server cannot write', () => {
   const cases: [Mode, string, () => Response][] = [
     ['native', 'Response.error()', () => Response.error()],
