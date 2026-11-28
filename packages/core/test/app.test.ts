@@ -346,6 +346,37 @@ describe('Miia Application', () => {
         expect(bodies[path].cancelled()).toBe(true)
       }
     })
+
+    it('cancels a stream set on ctx.res when a catching middleware answers with json()', async () => {
+      let body: ReturnType<typeof trackedBody> | undefined
+      const errorHandler: Middleware = async (ctx, next) => {
+        try {
+          await next()
+        } catch {
+          ctx.res.status(503).json({ error: 'Unavailable' })
+        }
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/events')
+        handler(ctx: RequestContext) {
+          body = trackedBody('data: 1\n\n')
+          ctx.res.header('Content-Type', 'text/event-stream').stream(body.stream)
+          throw new Error('upstream gone')
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M).use(errorHandler)
+      const res = await request(app, 'GET', '/events')
+      expect(res.status).toBe(503)
+      expect(res.headers.get('content-type')).toBe('application/json')
+      expect(await res.json()).toEqual({ error: 'Unavailable' })
+      expect(body?.cancelled()).toBe(true)
+    })
   })
 
   describe('error response headers', () => {
@@ -1092,6 +1123,168 @@ describe('Miia Application', () => {
       expect(res.status).toBe(201)
       expect(res.headers.get('X-Custom')).toBe('yes')
       expect(await res.text()).toBe('raw body')
+    })
+
+    it('cancels a stream set on ctx.res when the handler returns a Response of its own', async () => {
+      let body: ReturnType<typeof trackedBody> | undefined
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/')
+        handler(ctx: RequestContext) {
+          body = trackedBody('unsent')
+          ctx.res.stream(body.stream)
+          return new Response('x')
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M)
+      const res = await request(app, 'GET', '/')
+      expect(await res.text()).toBe('x')
+      expect(body?.cancelled()).toBe(true)
+    })
+
+    it('keeps a stream set on ctx.res that is the body of the returned Response', async () => {
+      const bodies: Record<string, ReturnType<typeof trackedBody>> = {}
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/built')
+        built(ctx: RequestContext) {
+          bodies.built = trackedBody('whole')
+          ctx.res.stream(bodies.built.stream)
+          return ctx.res.build()
+        }
+
+        @Get('/wrapped')
+        wrapped(ctx: RequestContext) {
+          bodies.wrapped = trackedBody('whole')
+          ctx.res.stream(bodies.wrapped.stream)
+          return new Response(bodies.wrapped.stream)
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M)
+      for (const path of ['built', 'wrapped']) {
+        const res = await request(app, 'GET', `/${path}`)
+        expect(await res.text()).toBe('whole')
+        expect(bodies[path].cancelled()).toBe(false)
+      }
+    })
+
+    it('cancels the body of a returned Response when a global middleware throws after it', async () => {
+      let body: ReturnType<typeof trackedBody> | undefined
+      const late: Middleware = async (_ctx, next) => {
+        await next()
+        throw new Error('late')
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/file')
+        handler(_ctx: RequestContext) {
+          body = trackedBody('abc')
+          return new Response(body.stream)
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M).use(late)
+      const res = await request(app, 'GET', '/file')
+      expect(res.status).toBe(500)
+      expect(await res.json()).toEqual({
+        statusCode: 500,
+        error: 'Internal Server Error',
+        message: 'Internal Server Error',
+      })
+      expect(body?.cancelled()).toBe(true)
+    })
+
+    it('cancels the body of a returned Response when a route middleware throws after it', async () => {
+      const bodies: ReturnType<typeof trackedBody>[] = []
+      const late: Middleware = async (_ctx, next) => {
+        await next()
+        throw new Error('late')
+      }
+      const passThrough: Middleware = (_ctx, next) => next()
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/file')
+        @Use(late)
+        handler(_ctx: RequestContext) {
+          const body = trackedBody('abc')
+          bodies.push(body)
+          return new Response(body.stream)
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      for (const app of [
+        new Miia({ logger: false }).register(M),
+        new Miia({ logger: false }).register(M).use(passThrough),
+      ]) {
+        const res = await request(app, 'GET', '/file')
+        expect(res.status).toBe(500)
+        expect(bodies.at(-1)?.cancelled()).toBe(true)
+      }
+      expect(bodies.length).toBe(2)
+    })
+
+    // The way out of respond() that Deno's header check of a returned Response takes; on Bun the end of the request
+    // scope can throw there too, when the onDestroy() lookup of a request-scoped instance does
+    it('cancels the body of a returned Response when respond() throws, with and without global middleware', async () => {
+      const bodies: ReturnType<typeof trackedBody>[] = []
+
+      @Injectable({ scope: 'request' })
+      class Fragile {
+        get onDestroy(): never {
+          throw new Error('no hook')
+        }
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/sync')
+        sync(ctx: RequestContext) {
+          ctx.resolve(Fragile)
+          const body = trackedBody('abc')
+          bodies.push(body)
+          return new Response(body.stream)
+        }
+
+        @Get('/async')
+        async later(ctx: RequestContext) {
+          await null
+          return this.sync(ctx)
+        }
+      }
+
+      @Module({ controllers: [Ctrl], providers: [Fragile] })
+      class M {}
+
+      const passThrough: Middleware = (_ctx, next) => next()
+      for (const app of [
+        new Miia({ logger: false }).register(M),
+        new Miia({ logger: false }).register(M).use(passThrough),
+      ]) {
+        for (const path of ['/sync', '/async']) {
+          const res = await request(app, 'GET', path)
+          expect(res.status).toBe(500)
+          expect(bodies.at(-1)?.cancelled()).toBe(true)
+        }
+      }
+      expect(bodies.length).toBe(4)
     })
   })
 

@@ -3,7 +3,7 @@ import { CLOSED, Container, REQUEST_CONTEXT, requestContextReplaced, type Shutdo
 import { DiscoveryService } from '../discovery/index.js'
 import { type AddRouteOptions, type GlobalGuardBinding, type MatchResult, Router } from '../router.js'
 import { compose, guardToMiddleware, type Pipeline } from '../middleware.js'
-import { headerValue, ResponseBuilder } from '../response.js'
+import { cancelBody, headerValue, ResponseBuilder } from '../response.js'
 import {
   BadRequestException,
   errorBody,
@@ -327,14 +327,25 @@ export class Miia {
       )
     }
 
-    // Sync when neither the handler nor a route pipeline is async
+    // Sync when neither the handler nor a route pipeline is async. A returned Response that respond() throws on is
+    // never sent, so its body is cancelled.
+    let result: unknown
     try {
-      const result = this.runMatched(matched, ctx, method)
+      result = this.runMatched(matched, ctx, method)
       if (result instanceof Promise) {
-        return result.then((value) => this.respond(value, ctx, method)).catch((error) => this.fail(error, ctx))
+        return result
+          .then((value) => {
+            result = value
+            return this.respond(value, ctx, method)
+          })
+          .catch((error) => {
+            cancelResult(result)
+            return this.fail(error, ctx)
+          })
       }
       return this.respond(result, ctx, method)
     } catch (error) {
+      cancelResult(result)
       return this.fail(error, ctx)
     }
   }
@@ -597,7 +608,14 @@ export class Miia {
       }
       result = value
       return DONE
-    }).then(() => result)
+    }).then(
+      () => result,
+      // A middleware threw after the handler returned: a Response it returned is never sent
+      (error) => {
+        cancelResult(result)
+        throw error
+      },
+    )
   }
 
   private handleWithGlobalPipeline(
@@ -621,7 +639,11 @@ export class Miia {
       return DONE
     })
       .then(() => this.respond(result, ctx, method))
-      .catch((error) => this.fail(error, ctx))
+      .catch((error) => {
+        // A global middleware threw after the handler returned, or respond() did
+        cancelResult(result)
+        return this.fail(error, ctx)
+      })
   }
 
   /**
@@ -629,7 +651,8 @@ export class Miia {
    * middleware already set is kept, under its own Content-Type, for GET and HEAD alike; HEAD never
    * serializes the result, it only gets the Content-Type a GET would, and a stream set on `ctx.res` or the
    * body of a returned Response is cancelled. Under 204, 205 or 304 there is no body at all: the result is
-   * not serialized, and a body set on `ctx.res` is dropped. A returned `ctx.res` is no result: the response
+   * not serialized, and a body set on `ctx.res` is dropped. A returned Response wins over `ctx.res`, whose
+   * stream is cancelled unless it is that Response's body. A returned `ctx.res` is no result: the response
    * is built from it.
    */
   private respond(result: unknown, ctx: Context, method: string): Response {
@@ -640,6 +663,8 @@ export class Miia {
       response = new Response(JSON.stringify(result), JSON_RESPONSE_INIT)
     } else if (result instanceof Response) {
       if (method === 'HEAD') cancelResponseBody(result)
+      const own = bodyOf(res)
+      if (own instanceof ReadableStream) cancelUnlessBodyOf(own, result)
       if (IS_DENO) assertWritableHeaders(result.headers)
       response = method === 'HEAD' ? new Response(null, { status: result.status, headers: result.headers }) : result
     } else if (isNullBodyStatus(res.getStatus())) {
@@ -895,19 +920,31 @@ function isNullBodyStatus(status: number): boolean {
   return status === 204 || status === 205 || status === 304
 }
 
-/** A body that is not sent: a stream is cancelled, so its producer stops. */
-function cancelBody(body: unknown): void {
-  if (body instanceof ReadableStream) body.cancel().catch(() => {})
-}
-
 /**
- * The body of a returned Response that HEAD drops. Best effort: in the adapters' optimized mode `body` builds the real
+ * The body of a returned Response that is not sent. Best effort: in the adapters' optimized mode `body` builds the real
  * Response, which can refuse an init the light one took (a `statusText` that is not a ByteString).
  */
 function cancelResponseBody(response: Response): void {
   try {
     cancelBody(response.body)
   } catch {}
+}
+
+/** A result that never became the response: the body of a returned Response is cancelled. */
+function cancelResult(result: unknown): void {
+  if (result instanceof Response) cancelResponseBody(result)
+}
+
+/**
+ * A stream set on `ctx.res` when the handler returned a Response of its own. Kept when it is that Response's body
+ * (`return ctx.res.build()`, `new Response(stream)`); a body the Response cannot give is not sent either.
+ */
+function cancelUnlessBodyOf(stream: ReadableStream, response: Response): void {
+  let body: ReadableStream | null = null
+  try {
+    body = response.body
+  } catch {}
+  if (body !== stream) cancelBody(stream)
 }
 
 /** The response of a null body status: a body set on `ctx.res` is dropped with the headers that described it. */

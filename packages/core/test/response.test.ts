@@ -5,6 +5,22 @@ import { headerValue } from '../src/response.js'
 // Headers takes them, node:http and Deno refuse to write them
 const UNWRITABLE = ['\x01', '\x0b', '\x1f', '\x7f']
 
+/** A finite body read through `pull()`, which tells whether it was cancelled. */
+function trackedBody(text: string): { stream: ReadableStream<Uint8Array>; cancelled: () => boolean } {
+  let cancelled = false
+  let pulls = 0
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (pulls++ === 0) controller.enqueue(new TextEncoder().encode(text))
+      else controller.close()
+    },
+    cancel() {
+      cancelled = true
+    },
+  })
+  return { stream, cancelled: () => cancelled }
+}
+
 describe('ResponseBuilder', () => {
   it('should build a default 200 response', () => {
     const res = new ResponseBuilder().build()
@@ -126,6 +142,45 @@ describe('ResponseBuilder', () => {
   it('stores a number passed as a header value as its string', () => {
     const builder = new ResponseBuilder().header('X-Count', 42 as never)
     expect(builder.getHeaders().get('X-Count')).toBe('42')
+  })
+})
+
+describe('ResponseBuilder over a stream', () => {
+  it('json(), text() and html() cancel the stream they replace', async () => {
+    const replacements: [(builder: ResponseBuilder) => ResponseBuilder, string][] = [
+      [(builder) => builder.json({ a: 1 }), '{"a":1}'],
+      [(builder) => builder.text('plain'), 'plain'],
+      [(builder) => builder.html('<p>page</p>'), '<p>page</p>'],
+    ]
+    for (const [replace, expected] of replacements) {
+      const body = trackedBody('x')
+      const builder = replace(new ResponseBuilder().stream(body.stream))
+      expect(body.cancelled()).toBe(true)
+      expect(await builder.build().text()).toBe(expected)
+    }
+  })
+
+  it('a json() that throws leaves the stream as the body, not cancelled', async () => {
+    const body = trackedBody('x')
+    const builder = new ResponseBuilder().stream(body.stream)
+    const circular: Record<string, unknown> = {}
+    circular.self = circular
+    expect(() => builder.json(circular)).toThrow(TypeError)
+    expect(body.cancelled()).toBe(false)
+    expect(await builder.build().text()).toBe('x')
+  })
+
+  it('stream() does not cancel the stream it replaces, which the new one may wrap', async () => {
+    const first = trackedBody('a')
+    const second = trackedBody('b')
+    const builder = new ResponseBuilder().stream(first.stream).stream(second.stream)
+    expect(first.cancelled()).toBe(false)
+    expect(await builder.build().text()).toBe('b')
+
+    const same = trackedBody('c')
+    const twice = new ResponseBuilder().stream(same.stream).stream(same.stream)
+    expect(same.cancelled()).toBe(false)
+    expect(await twice.build().text()).toBe('c')
   })
 })
 

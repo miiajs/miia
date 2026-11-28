@@ -11,6 +11,14 @@ export function headerValue(name: string, value: string): string {
   return text
 }
 
+/**
+ * A body that is not sent: a stream is cancelled, so its producer stops.
+ * @internal
+ */
+export function cancelBody(body: unknown): void {
+  if (body instanceof ReadableStream) body.cancel().catch(() => {})
+}
+
 export class ResponseBuilder {
   private _status = 200
   private _headers: Headers | null = null
@@ -35,16 +43,20 @@ export class ResponseBuilder {
     return this
   }
 
+  // json(), text() and html() cancel a stream they replace; a value that does not serialize leaves it as the body
   json(data: unknown): this {
+    const body = JSON.stringify(data)
     this._modified = true
     this.ensureHeaders().set('Content-Type', 'application/json')
-    this._body = JSON.stringify(data)
+    if (this._body !== null) cancelBody(this._body)
+    this._body = body
     return this
   }
 
   text(data: string): this {
     this._modified = true
     this.ensureHeaders().set('Content-Type', 'text/plain; charset=utf-8')
+    if (this._body !== null) cancelBody(this._body)
     this._body = data
     return this
   }
@@ -52,6 +64,7 @@ export class ResponseBuilder {
   html(data: string): this {
     this._modified = true
     this.ensureHeaders().set('Content-Type', 'text/html; charset=utf-8')
+    if (this._body !== null) cancelBody(this._body)
     this._body = data
     return this
   }
@@ -81,6 +94,7 @@ export class ResponseBuilder {
     return this
   }
 
+  // Not cancelled here: the new stream may read the one it replaces
   stream(readable: ReadableStream): this {
     this._modified = true
     this._body = readable
