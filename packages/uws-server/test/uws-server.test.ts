@@ -520,6 +520,47 @@ describe('uws-server', () => {
     })
   })
 
+  // ── Date header ───────────────────────────────────────────
+
+  describe('a Date header on the response', () => {
+    const DATE = 'Thu, 01 Jan 2026 00:00:00 GMT'
+    for (const mode of ['optimized', 'native'] as const) {
+      it(`should go out as the one Date line uWS writes (${mode} mode)`, async () => {
+        const port = nextPort++
+        server = await serve({
+          port,
+          mode,
+          fetch: (req) => {
+            const headers = { date: DATE }
+            if (new URL(req.url).pathname === '/stream') {
+              const body = new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.enqueue(new TextEncoder().encode('streamed'))
+                  controller.close()
+                },
+              })
+              return new Response(body, { headers })
+            }
+            return new Response('text', { headers })
+          },
+        })
+
+        const cases: [string, RegExp][] = [
+          ['GET /text', /(\r\n\r\ntext|\r\n0\r\n\r\n)$/],
+          ['GET /stream', /\r\n0\r\n\r\n$/],
+          ['HEAD /text', /\r\n\r\n$/],
+        ]
+        for (const [line, until] of cases) {
+          const received = await exchange(port, `${line} HTTP/1.1\r\nHost: localhost\r\n\r\n`, until)
+          const [head] = splitHead(received)
+          const dates = head.split('\r\n').filter((header) => header.startsWith('date:'))
+          assert.equal(dates.length, 1, `${line}: ${head}`)
+          assert.notEqual(dates[0], `date: ${DATE.toLowerCase()}`, line)
+        }
+      })
+    }
+  })
+
   // ── LightResponse static methods ──────────────────────────
 
   describe('LightResponse static methods', () => {

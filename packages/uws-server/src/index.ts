@@ -1129,15 +1129,15 @@ function connInfo(
 }
 
 /**
- * Writes the response headers except Content-Length and Transfer-Encoding: uWS frames every response itself, and
- * a forwarded copy would go out next to its own. Returns the declared Content-Length, -1 when there is none or it
- * is not a valid length.
+ * Writes the response headers except Content-Length, Transfer-Encoding and Date: uWS frames every response itself
+ * and writes its own Date on every one, and a forwarded copy would go out next to its own. Returns the declared
+ * Content-Length, -1 when there is none or it is not a valid length.
  */
 function writeHeaders(res: HttpResponse, headers: Headers): number {
   let length = -1
   headers.forEach((value: string, key: string) => {
     if (key === 'content-length') length = /^\d{1,15}$/.test(value) ? Number(value) : -1
-    else if (key !== 'transfer-encoding') res.writeHeader(key, value)
+    else if (key !== 'transfer-encoding' && key !== 'date') res.writeHeader(key, value)
   })
   return length
 }
