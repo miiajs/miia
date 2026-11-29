@@ -883,7 +883,11 @@ export const serve = async ({
     }
 
     const sendResponse = (response: Response): void | Promise<void> => {
-      if (aborted) return
+      // A client gone while the handler worked: a stream body is cancelled, a cached one has nothing to cancel
+      if (aborted) {
+        if (!(response as any)[CACHE]) response.body?.cancel().catch(() => {})
+        return
+      }
 
       // Fast path: LightResponse CACHE - zero async, one cork
       // Content-Length is set automatically by uWS res.end(body)

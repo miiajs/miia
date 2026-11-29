@@ -817,6 +817,91 @@ describe('uws-server', () => {
     })
   })
 
+  // ── A response returned after the client has gone ─────────
+
+  describe('a response returned after the client has gone', () => {
+    /** A GET whose connection is closed once the handler has started, while it still works. */
+    async function leaveEarly(port: number, started: () => boolean): Promise<void> {
+      const socket = net.connect(port, '127.0.0.1')
+      socket.on('error', () => {})
+      await once(socket, 'connect')
+      socket.write('GET /late HTTP/1.1\r\nHost: localhost\r\n\r\n')
+      const since = Date.now()
+      while (!started() && Date.now() - since < 1000) await sleep(5)
+      socket.destroy()
+    }
+
+    for (const mode of ['optimized', 'native'] as const) {
+      it(`should cancel a stream body (${mode} mode)`, async () => {
+        const port = nextPort++
+        let started = false
+        let cancelled = 0
+        server = await serve({
+          port,
+          mode,
+          fetch: async () => {
+            started = true
+            await sleep(200)
+            const body = new ReadableStream<Uint8Array>({
+              pull(controller) {
+                controller.enqueue(new Uint8Array(8))
+              },
+              cancel() {
+                cancelled++
+              },
+            })
+            return new Response(body)
+          },
+        })
+
+        await leaveEarly(port, () => started)
+        const since = Date.now()
+        while (cancelled === 0 && Date.now() - since < 1000) await sleep(5)
+        assert.equal(cancelled, 1)
+      })
+
+      it(`should drop an in-memory body and answer the next request (${mode} mode)`, async () => {
+        const port = nextPort++
+        let started = false
+        let returned = false
+        let bodyRead = false
+        const errors: string[] = []
+        server = await serve({
+          port,
+          mode,
+          logger: { error: (message: string) => errors.push(message) },
+          fetch: async (req) => {
+            if (new URL(req.url).pathname === '/next') return new Response('next')
+            started = true
+            await sleep(200)
+            const response = new Response('late')
+            if (mode === 'optimized') {
+              // Over the class getter: a cached body is dropped without its real Response being built
+              Object.defineProperty(response, 'body', {
+                get() {
+                  bodyRead = true
+                  return null
+                },
+              })
+            }
+            returned = true
+            return response
+          },
+        })
+
+        await leaveEarly(port, () => started)
+        const since = Date.now()
+        while (!returned && Date.now() - since < 1000) await sleep(5)
+        await sleep(20)
+        const res = await request(`http://localhost:${port}/next`)
+        assert.deepEqual(
+          { returned, status: res.status, body: res.body, bodyRead, errors },
+          { returned: true, status: 200, body: 'next', bodyRead: false, errors: [] },
+        )
+      })
+    }
+  })
+
   // ── Native mode ───────────────────────────────────────────
 
   describe('native mode', () => {
