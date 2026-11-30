@@ -1288,6 +1288,340 @@ describe('Miia Application', () => {
     })
   })
 
+  describe('a response written after the handler returned', () => {
+    const passThrough: Middleware = (_ctx, next) => next()
+    const teapot: Middleware = async (ctx, next) => {
+      await next()
+      ctx.res.status(418).text('teapot')
+    }
+
+    it('a middleware that catches an error thrown after the handler returned a Response answers with what it wrote', async () => {
+      const bodies: ReturnType<typeof trackedBody>[] = []
+      const catcher: Middleware = async (ctx, next) => {
+        try {
+          await next()
+        } catch {
+          ctx.res.status(503).json({ caught: true })
+        }
+      }
+      const thrower: Middleware = async (_ctx, next) => {
+        await next()
+        throw new Error('late')
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/sync')
+        sync(_ctx: RequestContext) {
+          const body = trackedBody('handler')
+          bodies.push(body)
+          return new Response(body.stream)
+        }
+
+        @Get('/async')
+        async later(ctx: RequestContext) {
+          await null
+          return this.sync(ctx)
+        }
+
+        @Get('/route')
+        @Use(thrower)
+        route(ctx: RequestContext) {
+          return this.sync(ctx)
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const globalThrower = new Miia({ logger: false }).register(M).use(catcher, thrower)
+      const routeThrower = new Miia({ logger: false }).register(M).use(catcher)
+      for (const [app, path] of [
+        [globalThrower, '/sync'],
+        [globalThrower, '/async'],
+        [routeThrower, '/route'],
+      ] as const) {
+        const res = await request(app, 'GET', path)
+        expect(res.status).toBe(503)
+        expect(await res.json()).toEqual({ caught: true })
+        expect(bodies.at(-1)?.cancelled()).toBe(true)
+      }
+      expect(bodies.length).toBe(3)
+    })
+
+    it('a body a middleware writes after the handler returned a Response replaces it, in either layer', async () => {
+      @Controller('/')
+      class Ctrl {
+        @Get('/sync')
+        sync(_ctx: RequestContext) {
+          return new Response('handler')
+        }
+
+        @Get('/async')
+        async later(_ctx: RequestContext) {
+          await null
+          return new Response('handler')
+        }
+
+        @Get('/passing')
+        @Use(passThrough)
+        passing(_ctx: RequestContext) {
+          return new Response('handler')
+        }
+
+        @Get('/route')
+        @Use(teapot)
+        route(_ctx: RequestContext) {
+          return new Response('handler')
+        }
+
+        @Get('/route-async')
+        @Use(teapot)
+        async routeLater(_ctx: RequestContext) {
+          await null
+          return new Response('handler')
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const globalWrite = new Miia({ logger: false }).register(M).use(teapot)
+      const routeWrite = new Miia({ logger: false }).register(M)
+      const routeWriteUnderGlobal = new Miia({ logger: false }).register(M).use(passThrough)
+      for (const [app, path] of [
+        [globalWrite, '/sync'],
+        [globalWrite, '/async'],
+        [globalWrite, '/passing'],
+        [routeWrite, '/route'],
+        [routeWrite, '/route-async'],
+        [routeWriteUnderGlobal, '/route'],
+        [routeWriteUnderGlobal, '/route-async'],
+      ] as const) {
+        const res = await request(app, 'GET', path)
+        expect(res.status).toBe(418)
+        expect(res.headers.get('content-type')).toBe('text/plain; charset=utf-8')
+        expect(await res.text()).toBe('teapot')
+      }
+    })
+
+    it('cancels the body of the Response a late write replaced', async () => {
+      let body: ReturnType<typeof trackedBody> | undefined
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/file')
+        handler(_ctx: RequestContext) {
+          body = trackedBody('abc')
+          return new Response(body.stream)
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M).use(teapot)
+      const res = await request(app, 'GET', '/file')
+      expect(await res.text()).toBe('teapot')
+      expect(body?.cancelled()).toBe(true)
+    })
+
+    it('a redirect a middleware writes after the handler returned a Response replaces it, with no body', async () => {
+      const bodies: ReturnType<typeof trackedBody>[] = []
+      const toLogin: Middleware = async (ctx, next) => {
+        await next()
+        ctx.res.redirect('/login')
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/plain')
+        plain(_ctx: RequestContext) {
+          const body = trackedBody('handler')
+          bodies.push(body)
+          return new Response(body.stream, { headers: { 'Content-Type': 'text/plain' } })
+        }
+
+        @Get('/own')
+        own(ctx: RequestContext) {
+          ctx.res.json({ own: 1 })
+          return this.plain(ctx)
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M).use(toLogin)
+      for (const path of ['/plain', '/own']) {
+        const res = await request(app, 'GET', path)
+        expect(res.status).toBe(302)
+        expect(res.headers.get('location')).toBe('/login')
+        expect(res.headers.get('content-type')).toBeNull()
+        expect(await res.text()).toBe('')
+        expect(bodies.at(-1)?.cancelled()).toBe(true)
+      }
+    })
+
+    it('a late write replaces a returned ctx.res.build() over a stream, which it cancels', async () => {
+      const bodies: ReturnType<typeof trackedBody>[] = []
+      const lateJson: Middleware = async (ctx, next) => {
+        await next()
+        ctx.res.json({ late: true })
+      }
+      const lateRedirect: Middleware = async (ctx, next) => {
+        await next()
+        ctx.res.redirect('/login')
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/')
+        handler(ctx: RequestContext) {
+          const body = trackedBody('stream')
+          bodies.push(body)
+          ctx.res.stream(body.stream)
+          return ctx.res.build()
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const json = await request(new Miia({ logger: false }).register(M).use(lateJson), 'GET', '/')
+      expect(json.status).toBe(200)
+      expect(await json.json()).toEqual({ late: true })
+      expect(bodies[0].cancelled()).toBe(true)
+
+      const redirect = await request(new Miia({ logger: false }).register(M).use(lateRedirect), 'GET', '/')
+      expect(redirect.status).toBe(302)
+      expect(redirect.headers.get('location')).toBe('/login')
+      expect(await redirect.text()).toBe('')
+      expect(bodies[1].cancelled()).toBe(true)
+    })
+
+    it('keeps the stream of a returned ctx.res.build() that a late stream() sets again', async () => {
+      const body = trackedBody('whole')
+      const again: Middleware = async (ctx, next) => {
+        await next()
+        ctx.res.status(206).stream(body.stream)
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/')
+        handler(ctx: RequestContext) {
+          ctx.res.stream(body.stream)
+          return ctx.res.build()
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const res = await request(new Miia({ logger: false }).register(M).use(again), 'GET', '/')
+      expect(res.status).toBe(206)
+      expect(await res.text()).toBe('whole')
+      expect(body.cancelled()).toBe(false)
+    })
+
+    it('HEAD: the late write gives the status and headers, without a body', async () => {
+      let body: ReturnType<typeof trackedBody> | undefined
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/file')
+        handler(_ctx: RequestContext) {
+          body = trackedBody('abc')
+          return new Response(body.stream, { headers: { 'X-Handler': 'yes' } })
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M).use(teapot)
+      const res = await request(app, 'HEAD', '/file')
+      expect(res.status).toBe(418)
+      expect(res.headers.get('content-type')).toBe('text/plain; charset=utf-8')
+      expect(res.headers.get('x-handler')).toBeNull()
+      expect(await res.text()).toBe('')
+      expect(body?.cancelled()).toBe(true)
+    })
+
+    it('status, headers and cookies written after the handler returned do not replace its Response', async () => {
+      const decorate: Middleware = async (ctx, next) => {
+        await next()
+        ctx.res.status(418).header('X-Late', '1').cookie('late', '1')
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/')
+        handler(_ctx: RequestContext) {
+          return new Response('handler', { status: 201 })
+        }
+
+        @Get('/route')
+        @Use(decorate)
+        route(_ctx: RequestContext) {
+          return new Response('handler', { status: 201 })
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      for (const [app, path] of [
+        [new Miia({ logger: false }).register(M).use(decorate), '/'],
+        [new Miia({ logger: false }).register(M), '/route'],
+      ] as const) {
+        const res = await request(app, 'GET', path)
+        expect(res.status).toBe(201)
+        expect(res.headers.get('x-late')).toBeNull()
+        expect(res.headers.get('set-cookie')).toBeNull()
+        expect(await res.text()).toBe('handler')
+      }
+    })
+
+    it('a returned Response wins over what the handler or a middleware wrote to ctx.res before it returned', async () => {
+      const early: Middleware = async (ctx, next) => {
+        ctx.res.text('early')
+        await next()
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/own')
+        own(ctx: RequestContext) {
+          ctx.res.json({ own: 1 })
+          return new Response('handler')
+        }
+
+        @Get('/early')
+        @Use(early)
+        early(_ctx: RequestContext) {
+          return new Response('handler')
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      for (const app of [
+        new Miia({ logger: false }).register(M),
+        new Miia({ logger: false }).register(M).use(passThrough),
+        new Miia({ logger: false }).register(M).use(early),
+      ]) {
+        for (const path of ['/own', '/early']) {
+          const res = await request(app, 'GET', path)
+          expect(res.status).toBe(200)
+          expect(await res.text()).toBe('handler')
+        }
+      }
+    })
+  })
+
   describe('statuses without a body (204, 205, 304)', () => {
     it('answers an HttpException with that status and no body, keeping middleware headers', async () => {
       const requestId: Middleware = async (ctx, next) => {

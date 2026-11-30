@@ -19,12 +19,30 @@ export function cancelBody(body: unknown): void {
   if (body instanceof ReadableStream) body.cancel().catch(() => {})
 }
 
+/**
+ * Dropped with the body they describe: stale values would mis-describe what goes out instead and cause clients to
+ * mis-parse or hang.
+ * @internal
+ */
+export const BODY_HEADERS_TO_STRIP = [
+  'content-type',
+  'content-length',
+  'content-encoding',
+  'transfer-encoding',
+] as const
+
 export class ResponseBuilder {
   private _status = 200
   private _headers: Headers | null = null
   private _body: BodyInit | null = null
   /** @internal */
   _modified = false
+  /**
+   * 0 until the handler returns, 1 once it has, 2 once a body or a redirect is written after that - which then
+   * replaces a Response the handler returned.
+   * @internal
+   */
+  _phase: 0 | 1 | 2 = 0
 
   private ensureHeaders(): Headers {
     return (this._headers ??= new Headers())
@@ -47,6 +65,7 @@ export class ResponseBuilder {
   json(data: unknown): this {
     const body = JSON.stringify(data)
     this._modified = true
+    if (this._phase === 1) this._phase = 2
     this.ensureHeaders().set('Content-Type', 'application/json')
     if (this._body !== null) cancelBody(this._body)
     this._body = body
@@ -55,6 +74,7 @@ export class ResponseBuilder {
 
   text(data: string): this {
     this._modified = true
+    if (this._phase === 1) this._phase = 2
     this.ensureHeaders().set('Content-Type', 'text/plain; charset=utf-8')
     if (this._body !== null) cancelBody(this._body)
     this._body = data
@@ -63,6 +83,7 @@ export class ResponseBuilder {
 
   html(data: string): this {
     this._modified = true
+    if (this._phase === 1) this._phase = 2
     this.ensureHeaders().set('Content-Type', 'text/html; charset=utf-8')
     if (this._body !== null) cancelBody(this._body)
     this._body = data
@@ -86,17 +107,26 @@ export class ResponseBuilder {
     return this.cookie(name, '', { ...options, path: options?.path ?? '/', expires: new Date(0), maxAge: 0 })
   }
 
+  // The whole response: a body set before is dropped, a stream cancelled
   redirect(url: string, status = 302): this {
     const location = headerValue('Location', url)
     this._modified = true
+    if (this._phase === 1) this._phase = 2
     this._status = status
-    this.ensureHeaders().set('Location', location)
+    const headers = this.ensureHeaders()
+    if (this._body !== null) {
+      cancelBody(this._body)
+      this._body = null
+      for (const name of BODY_HEADERS_TO_STRIP) headers.delete(name)
+    }
+    headers.set('Location', location)
     return this
   }
 
   // Not cancelled here: the new stream may read the one it replaces
   stream(readable: ReadableStream): this {
     this._modified = true
+    if (this._phase === 1) this._phase = 2
     this._body = readable
     return this
   }

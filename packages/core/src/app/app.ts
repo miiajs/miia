@@ -3,7 +3,7 @@ import { CLOSED, Container, REQUEST_CONTEXT, requestContextReplaced, type Shutdo
 import { DiscoveryService } from '../discovery/index.js'
 import { type AddRouteOptions, type GlobalGuardBinding, type MatchResult, Router } from '../router.js'
 import { compose, guardToMiddleware, type Pipeline } from '../middleware.js'
-import { cancelBody, headerValue, ResponseBuilder } from '../response.js'
+import { BODY_HEADERS_TO_STRIP, cancelBody, headerValue, ResponseBuilder } from '../response.js'
 import {
   BadRequestException,
   errorBody,
@@ -138,10 +138,6 @@ const ERROR_HEADERS = Object.freeze({ 'content-type': 'application/json' })
 const NOT_FOUND_INIT = Object.freeze({ status: 404, headers: ERROR_HEADERS })
 const DONE = Promise.resolve()
 const IS_DENO = 'Deno' in globalThis
-
-// Stripped from merged headers on the error path: stale values would mis-describe
-// the fresh JSON error envelope and cause clients to mis-parse or hang.
-const BODY_HEADERS_TO_STRIP = ['content-type', 'content-length', 'content-encoding', 'transfer-encoding'] as const
 
 // ─── Miia Application ───────────────────────────────────────
 
@@ -604,9 +600,11 @@ export class Miia {
       if (value instanceof Promise) {
         return value.then((v) => {
           result = v
+          ctx.res._phase = 1
         })
       }
       result = value
+      ctx.res._phase = 1
       return DONE
     }).then(
       () => result,
@@ -630,12 +628,15 @@ export class Miia {
       // Rejected, not thrown: the throw would only be caught by compose() again
       if (matched === null) return Promise.reject(notFound(method, pathname))
       const value = this.runMatched(matched, ctx, method)
+      // Marked here unless a route pipeline did already: a write in it may have moved the phase on
       if (value instanceof Promise) {
         return value.then((v) => {
           result = v
+          if (ctx.res._phase === 0) ctx.res._phase = 1
         })
       }
       result = value
+      if (ctx.res._phase === 0) ctx.res._phase = 1
       return DONE
     })
       .then(() => this.respond(result, ctx, method))
@@ -652,12 +653,18 @@ export class Miia {
    * serializes the result, it only gets the Content-Type a GET would, and a stream set on `ctx.res` or the
    * body of a returned Response is cancelled. Under 204, 205 or 304 there is no body at all: the result is
    * not serialized, and a body set on `ctx.res` is dropped. A returned Response wins over `ctx.res`, whose
-   * stream is cancelled unless it is that Response's body. A returned `ctx.res` is no result: the response
-   * is built from it.
+   * stream is cancelled unless it is that Response's body. A body or a redirect a middleware writes to
+   * `ctx.res` after the handler returned wins in turn: the Response is dropped, its body cancelled unless
+   * `ctx.res` holds it, and the response is built from `ctx.res`. A returned `ctx.res` is no result: the
+   * response is built from it.
    */
   private respond(result: unknown, ctx: Context, method: string): Response {
     const res = ctx.res
     if (result === res) result = undefined
+    if (res._phase === 2 && result instanceof Response) {
+      cancelReplaced(result, res)
+      result = undefined
+    }
     let response: Response
     if (result != null && !res._modified && method !== 'HEAD' && !(result instanceof Response)) {
       response = new Response(JSON.stringify(result), JSON_RESPONSE_INIT)
@@ -945,6 +952,14 @@ function cancelUnlessBodyOf(stream: ReadableStream, response: Response): void {
     body = response.body
   } catch {}
   if (body !== stream) cancelBody(stream)
+}
+
+/** A returned Response a later write to `ctx.res` replaced. Its body is kept when `ctx.res` holds it to send. */
+function cancelReplaced(response: Response, res: ResponseBuilder): void {
+  try {
+    const body = response.body
+    if (body !== bodyOf(res)) cancelBody(body)
+  } catch {}
 }
 
 /** The response of a null body status: a body set on `ctx.res` is dropped with the headers that described it. */

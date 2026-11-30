@@ -143,6 +143,24 @@ describe('ResponseBuilder', () => {
     const builder = new ResponseBuilder().header('X-Count', 42 as never)
     expect(builder.getHeaders().get('X-Count')).toBe('42')
   })
+
+  it('redirect() drops a body set before, with the headers that described it', async () => {
+    const writes: ((builder: ResponseBuilder) => ResponseBuilder)[] = [
+      (builder) => builder.json({ a: 1 }),
+      (builder) => builder.text('plain'),
+    ]
+    for (const write of writes) {
+      const res = write(new ResponseBuilder().header('Content-Encoding', 'gzip').header('X-Keep', '1'))
+        .redirect('/next', 303)
+        .build()
+      expect(res.status).toBe(303)
+      expect(res.headers.get('location')).toBe('/next')
+      expect(res.headers.get('content-type')).toBeNull()
+      expect(res.headers.get('content-encoding')).toBeNull()
+      expect(res.headers.get('x-keep')).toBe('1')
+      expect(await res.text()).toBe('')
+    }
+  })
 })
 
 describe('ResponseBuilder over a stream', () => {
@@ -181,6 +199,20 @@ describe('ResponseBuilder over a stream', () => {
     const twice = new ResponseBuilder().stream(same.stream).stream(same.stream)
     expect(same.cancelled()).toBe(false)
     expect(await twice.build().text()).toBe('c')
+  })
+
+  it('redirect() cancels the stream set before and drops it with its Content-Type', async () => {
+    const body = trackedBody('x')
+    const res = new ResponseBuilder()
+      .header('Content-Type', 'text/event-stream')
+      .stream(body.stream)
+      .redirect('/next')
+      .build()
+    expect(body.cancelled()).toBe(true)
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toBe('/next')
+    expect(res.headers.get('content-type')).toBeNull()
+    expect(await res.text()).toBe('')
   })
 })
 
