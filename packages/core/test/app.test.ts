@@ -1620,6 +1620,91 @@ describe('Miia Application', () => {
         }
       }
     })
+
+    it('a redirect a middleware writes after catching a late error drops the value the handler returned', async () => {
+      const toLogin: Middleware = async (ctx, next) => {
+        try {
+          await next()
+        } catch {
+          ctx.res.redirect('/login')
+        }
+      }
+      const thrower: Middleware = async (_ctx, next) => {
+        await next()
+        throw new Error('late')
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/sync')
+        sync(_ctx: RequestContext) {
+          return { secret: 'handler data' }
+        }
+
+        @Get('/async')
+        async later(_ctx: RequestContext) {
+          await null
+          return { secret: 'handler data' }
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M).use(toLogin, thrower)
+      for (const path of ['/sync', '/async']) {
+        const res = await request(app, 'GET', path)
+        expect(res.status).toBe(302)
+        expect(res.headers.get('location')).toBe('/login')
+        expect(res.headers.get('content-type')).toBeNull()
+        expect(await res.text()).toBe('')
+      }
+    })
+
+    it('a body a middleware writes after the handler returned a value replaces the value', async () => {
+      @Controller('/')
+      class Ctrl {
+        @Get('/')
+        handler(_ctx: RequestContext) {
+          return { secret: 'handler data' }
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const late: Middleware = async (ctx, next) => {
+        await next()
+        ctx.res.status(418).text('x')
+      }
+      const res = await request(new Miia({ logger: false }).register(M).use(late), 'GET', '/')
+      expect(res.status).toBe(418)
+      expect(res.headers.get('content-type')).toBe('text/plain; charset=utf-8')
+      expect(await res.text()).toBe('x')
+    })
+
+    it('a status or a header written after the handler returned a value keeps the value', async () => {
+      @Controller('/')
+      class Ctrl {
+        @Get('/')
+        handler(_ctx: RequestContext) {
+          return { kept: true }
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const decorate: Middleware = async (ctx, next) => {
+        await next()
+        ctx.res.status(202).header('X-Late', '1')
+      }
+      const res = await request(new Miia({ logger: false }).register(M).use(decorate), 'GET', '/')
+      expect(res.status).toBe(202)
+      expect(res.headers.get('x-late')).toBe('1')
+      expect(res.headers.get('content-type')).toBe('application/json')
+      expect(await res.json()).toEqual({ kept: true })
+    })
   })
 
   describe('statuses without a body (204, 205, 304)', () => {

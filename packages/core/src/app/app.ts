@@ -654,15 +654,15 @@ export class Miia {
    * body of a returned Response is cancelled. Under 204, 205 or 304 there is no body at all: the result is
    * not serialized, and a body set on `ctx.res` is dropped. A returned Response wins over `ctx.res`, whose
    * stream is cancelled unless it is that Response's body. A body or a redirect a middleware writes to
-   * `ctx.res` after the handler returned wins in turn: the Response is dropped, its body cancelled unless
-   * `ctx.res` holds it, and the response is built from `ctx.res`. A returned `ctx.res` is no result: the
-   * response is built from it.
+   * `ctx.res` after the handler returned wins in turn: the result is dropped whatever it is, a Response with
+   * its body cancelled unless `ctx.res` holds it, and the response is built from `ctx.res`. A returned
+   * `ctx.res` is no result: the response is built from it.
    */
   private respond(result: unknown, ctx: Context, method: string): Response {
     const res = ctx.res
     if (result === res) result = undefined
-    if (res._phase === 2 && result instanceof Response) {
-      cancelReplaced(result, res)
+    if (res._phase === 2) {
+      if (result instanceof Response) cancelReplaced(result, res)
       result = undefined
     }
     let response: Response
