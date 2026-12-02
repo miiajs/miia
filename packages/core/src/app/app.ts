@@ -3,7 +3,7 @@ import { CLOSED, Container, REQUEST_CONTEXT, requestContextReplaced, type Shutdo
 import { DiscoveryService } from '../discovery/index.js'
 import { type AddRouteOptions, type GlobalGuardBinding, type MatchResult, Router } from '../router.js'
 import { compose, guardToMiddleware, type Pipeline } from '../middleware.js'
-import { BODY_HEADERS_TO_STRIP, cancelBody, headerValue, ResponseBuilder } from '../response.js'
+import { BODY_HEADERS_TO_STRIP, cancelBody, headersOf, headerValue, ResponseBuilder } from '../response.js'
 import {
   BadRequestException,
   errorBody,
@@ -665,6 +665,7 @@ export class Miia {
       if (result instanceof Response) cancelReplaced(result, res)
       result = undefined
     }
+    if (IS_DENO && res._rawHeaders && !(result instanceof Response)) assertWritableRawHeaders(res)
     let response: Response
     if (result != null && !res._modified && method !== 'HEAD' && !(result instanceof Response)) {
       response = new Response(JSON.stringify(result), JSON_RESPONSE_INIT)
@@ -679,11 +680,11 @@ export class Miia {
     } else {
       if (result != null && !hasBody(res)) {
         if (method !== 'HEAD') sendJson(res, result)
-        else if (!res.getHeaders().has('content-type')) res.header('Content-Type', 'application/json')
+        else if (!headersOf(res)?.has('content-type')) res.header('Content-Type', 'application/json')
       }
       if (method === 'HEAD') {
         cancelBody(bodyOf(res))
-        response = new Response(null, { status: res.getStatus(), headers: res.getHeaders() })
+        response = new Response(null, { status: res.getStatus(), headers: headersOf(res) ?? undefined })
       } else {
         response = res.build()
       }
@@ -786,6 +787,7 @@ export class Miia {
     const headers = headersOf(ctx.res)
     if (headers === null) return new Response(body, empty ? { status } : { status, headers: ERROR_HEADERS })
     for (const name of BODY_HEADERS_TO_STRIP) headers.delete(name)
+    if (IS_DENO && ctx.res._rawHeaders) dropUnwritableHeaders(headers)
     if (!empty) headers.set('Content-Type', 'application/json')
     return new Response(body, { status, headers })
   }
@@ -917,6 +919,33 @@ export function assertWritableHeaders(headers: Headers): void {
   for (const [name, value] of headers) headerValue(name, value)
 }
 
+/**
+ * A value written through `getHeaders()` gets no check where it is set, so on Deno the headers of `ctx.res` are checked
+ * before a response is built from it.
+ * @internal Exported for tests, not from the package.
+ */
+export function assertWritableRawHeaders(res: ResponseBuilder): void {
+  const headers = headersOf(res)
+  if (headers !== null) assertWritableHeaders(headers)
+}
+
+/**
+ * The error response must go out: on Deno a header of `ctx.res` that cannot be written, set through `getHeaders()`, is
+ * left out of it.
+ * @internal Exported for tests, not from the package.
+ */
+export function dropUnwritableHeaders(headers: Headers): void {
+  const unwritable: string[] = []
+  for (const [name, value] of headers) {
+    try {
+      headerValue(name, value)
+    } catch {
+      unwritable.push(name)
+    }
+  }
+  for (const name of unwritable) headers.delete(name)
+}
+
 /** `new Response()` throws for a status outside 200..599, so an exception with one cannot be the error response. */
 function isResponseStatus(code: number): boolean {
   return Number.isInteger(code) && code >= 200 && code <= 599
@@ -983,11 +1012,6 @@ function bodyOf(res: ResponseBuilder): BodyInit | null {
   return (res as unknown as { _body: BodyInit | null })._body
 }
 
-/** The headers set so far, without creating them as `getHeaders()` would - `_headers` is private to ResponseBuilder. */
-function headersOf(res: ResponseBuilder): Headers | null {
-  return (res as unknown as { _headers: Headers | null })._headers
-}
-
 /** Whether a stack collected at limit 0 is its first line (V8: Node, Deno) or none at all (JSC: Bun). */
 let firstLineStacks: boolean | undefined
 
@@ -1020,7 +1044,7 @@ function stackAtLimitZero(): boolean {
 
 /** A returned value goes out as JSON, under the Content-Type the handler set if it set one. */
 function sendJson(res: ResponseBuilder, value: unknown): void {
-  const type = res.getHeaders().get('content-type')
+  const type = headersOf(res)?.get('content-type') ?? null
   res.json(value)
   if (type !== null) res.header('Content-Type', type)
 }

@@ -1,4 +1,4 @@
-import type { ResponseBuilder } from './response.js'
+import { headersOf, type ResponseBuilder } from './response.js'
 import type { Middleware } from './types.js'
 
 export interface CorsOptions {
@@ -89,7 +89,7 @@ export function cors(options: CorsOptions = {}): Middleware {
 
 /** Adds `Origin` to the `Vary` an earlier middleware may have set, instead of replacing it. */
 function varyOnOrigin(res: ResponseBuilder): void {
-  const vary = res.getHeaders().get('vary')
+  const vary = headersOf(res)?.get('vary') ?? null
   if (vary === null) {
     res.header('Vary', 'Origin')
     return

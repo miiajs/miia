@@ -14,6 +14,7 @@ import {
   Module,
   NotFoundException,
   Post,
+  ResponseBuilder,
   SkipGuard,
   Status,
   UnauthorizedException,
@@ -22,7 +23,7 @@ import {
   GUARD_FACTORY,
 } from '../src/index.js'
 import { Container } from '../src/di-container.js'
-import { assertWritableHeaders } from '../src/app/app.js'
+import { assertWritableHeaders, assertWritableRawHeaders, dropUnwritableHeaders } from '../src/app/app.js'
 
 // Helper to make requests to the app
 async function request(
@@ -1707,6 +1708,90 @@ describe('Miia Application', () => {
     })
   })
 
+  describe('headers written through ctx.res.getHeaders()', () => {
+    it('a header set through getHeaders() goes out with a returned value', async () => {
+      const early: Middleware = async (ctx, next) => {
+        ctx.res.getHeaders().set('X-Early', 'm')
+        await next()
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/')
+        handler(ctx: RequestContext) {
+          ctx.res.getHeaders().set('X-Custom', 'v')
+          return { ok: true }
+        }
+
+        @Get('/plain')
+        plain(_ctx: RequestContext) {
+          return { ok: true }
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const bare = await request(new Miia({ logger: false }).register(M), 'GET', '/')
+      expect(bare.headers.get('x-custom')).toBe('v')
+      expect(bare.headers.get('content-type')).toBe('application/json')
+      expect(await bare.json()).toEqual({ ok: true })
+
+      const fromMiddleware = await request(new Miia({ logger: false }).register(M).use(early), 'GET', '/plain')
+      expect(fromMiddleware.headers.get('x-early')).toBe('m')
+      expect(await fromMiddleware.json()).toEqual({ ok: true })
+    })
+
+    it("the framework's own header reads and writes leave the headers unmarked", async () => {
+      const builders: ResponseBuilder[] = []
+      const requestId: Middleware = async (ctx, next) => {
+        ctx.res.header('X-Request-Id', 'req-1')
+        await next()
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/plain')
+        plain(ctx: RequestContext) {
+          builders.push(ctx.res)
+          return { a: 1 }
+        }
+
+        @Get('/typed')
+        typed(ctx: RequestContext) {
+          builders.push(ctx.res)
+          ctx.res.header('Content-Type', 'application/vnd.api+json').cookie('sid', 'abc')
+          return { a: 1 }
+        }
+
+        @Get('/fail')
+        fail(ctx: RequestContext) {
+          builders.push(ctx.res)
+          throw new BadRequestException('no')
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      // No middleware: the inline fast path serves the value, ctx.res untouched
+      const plain = await request(new Miia({ logger: false }).register(M), 'GET', '/plain')
+      expect(await plain.json()).toEqual({ a: 1 })
+      expect(builders[0]._modified).toBe(false)
+      expect(builders[0]._rawHeaders).toBe(false)
+
+      const app = new Miia({ logger: false }).register(M).use(requestId, cors({ origin: ['http://a.test'] }))
+      const headers = { origin: 'http://a.test' }
+      const typed = await request(app, 'GET', '/typed', { headers })
+      expect(typed.headers.get('content-type')).toBe('application/vnd.api+json')
+      expect(typed.headers.get('vary')).toBe('Origin')
+      expect((await request(app, 'HEAD', '/plain', { headers })).headers.get('content-type')).toBe('application/json')
+      expect((await request(app, 'GET', '/fail', { headers })).status).toBe(400)
+      expect(builders.length).toBe(4)
+      for (const builder of builders.slice(1)) expect(builder._rawHeaders).toBe(false)
+    })
+  })
+
   describe('statuses without a body (204, 205, 304)', () => {
     it('answers an HttpException with that status and no body, keeping middleware headers', async () => {
       const requestId: Middleware = async (ctx, next) => {
@@ -2871,5 +2956,36 @@ describe('assertWritableHeaders', () => {
   it('passes clean headers', () => {
     const headers = new Headers({ 'X-Name': 'a\tb café', 'Content-Type': 'application/json' })
     expect(() => assertWritableHeaders(headers)).not.toThrow()
+  })
+})
+
+// respond() runs it on ctx.res on Deno only, once getHeaders() has been called
+describe('assertWritableRawHeaders', () => {
+  it('throws for a value with a control character written through getHeaders()', () => {
+    const res = new ResponseBuilder()
+    res.getHeaders().set('X-A', 'a\x01b')
+    expect(() => assertWritableRawHeaders(res)).toThrow(TypeError)
+  })
+
+  it('passes clean headers, and a response without any', () => {
+    const res = new ResponseBuilder().header('X-B', 'b')
+    res.getHeaders().set('X-Name', 'a\tb café')
+    expect(() => assertWritableRawHeaders(res)).not.toThrow()
+    expect(() => assertWritableRawHeaders(new ResponseBuilder())).not.toThrow()
+  })
+})
+
+// handleError() runs it on the headers of ctx.res on Deno only, once getHeaders() has been called
+describe('dropUnwritableHeaders', () => {
+  it('leaves out a header that cannot be written and keeps the rest', async () => {
+    const res = new ResponseBuilder().header('X-Request-Id', 'req-1').cookie('sid', 'abc')
+    res.getHeaders().set('X-A', 'a\x01b')
+    const headers = res.getHeaders()
+    dropUnwritableHeaders(headers)
+    const response = new Response('{}', { status: 500, headers })
+    expect(response.headers.get('x-a')).toBeNull()
+    expect(response.headers.get('x-request-id')).toBe('req-1')
+    expect(response.headers.getSetCookie()).toEqual(['sid=abc; Path=/'])
+    expect(() => assertWritableHeaders(response.headers)).not.toThrow()
   })
 })

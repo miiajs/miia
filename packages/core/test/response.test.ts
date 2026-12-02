@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import { ResponseBuilder } from '../src/index.js'
-import { headerValue } from '../src/response.js'
+import { headersOf, headerValue } from '../src/response.js'
 
 // Headers takes them, node:http and Deno refuse to write them
 const UNWRITABLE = ['\x01', '\x0b', '\x1f', '\x7f']
@@ -93,6 +93,24 @@ describe('ResponseBuilder', () => {
     const builder = new ResponseBuilder().status(404).header('X-Foo', 'bar')
     expect(builder.getStatus()).toBe(404)
     expect(builder.getHeaders().get('X-Foo')).toBe('bar')
+  })
+
+  it('getHeaders() marks the response modified and its headers as handed out', () => {
+    const builder = new ResponseBuilder()
+    builder.getHeaders().set('X-Custom', 'v')
+    expect(builder._modified).toBe(true)
+    expect(builder._rawHeaders).toBe(true)
+  })
+
+  it('headersOf() and the writes of the builder itself leave the headers unmarked', () => {
+    const builder = new ResponseBuilder()
+    expect(headersOf(builder)).toBeNull()
+    expect(builder._modified).toBe(false)
+    builder.status(201).header('X-A', '1').cookie('sid', 'abc').deleteCookie('old')
+    builder.json({ a: 1 }).text('t').html('<p></p>').redirect('/next')
+    builder.stream(new ReadableStream())
+    expect(headersOf(builder)?.get('x-a')).toBe('1')
+    expect(builder._rawHeaders).toBe(false)
   })
 
   it('header() rejects a value with a control character other than tab', () => {

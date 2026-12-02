@@ -43,6 +43,11 @@ export class ResponseBuilder {
    * @internal
    */
   _phase: 0 | 1 | 2 = 0
+  /**
+   * Set once `getHeaders()` has handed out the `Headers` object, where a value passes no check of `header()`.
+   * @internal
+   */
+  _rawHeaders = false
 
   private ensureHeaders(): Headers {
     return (this._headers ??= new Headers())
@@ -142,7 +147,19 @@ export class ResponseBuilder {
     return this._status
   }
 
+  /** The `Headers` object itself. Marks the response modified, so a header written there goes out. */
   getHeaders(): Headers {
+    this._modified = true
+    this._rawHeaders = true
     return this.ensureHeaders()
   }
+}
+
+/**
+ * The headers set so far, without creating them or marking the response as `getHeaders()` does - `_headers` is private
+ * to ResponseBuilder.
+ * @internal
+ */
+export function headersOf(res: ResponseBuilder): Headers | null {
+  return (res as unknown as { _headers: Headers | null })._headers
 }
