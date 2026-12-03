@@ -3,6 +3,7 @@ import { Miia } from '../src/app/index.js'
 import { Controller, Module, Get, Post, BodyLimit, Use } from '../src/decorators/index.js'
 import { PayloadTooLargeException } from '../src/exceptions.js'
 import { countingLimitStream, applyBodyCeiling, DEFAULT_BODY_LIMIT } from '../src/body-limit.js'
+import { isBodyLimitError } from '../src/index.js'
 import type { Middleware, RequestContext } from '../src/types.js'
 
 async function request(
@@ -421,6 +422,93 @@ describe('body limit - Bun maxRequestBodySize error', () => {
     const res = await capturingApp(Ctrl, errors).fetch(bunRequest('/items', 'Request body exceeded the limit'))
     expect(res.status).toBe(500)
     expect(errors).toEqual(['Unhandled error'])
+  })
+})
+
+describe("body limit - an adapter's PayloadTooLargeError read through ctx", () => {
+  // node-server/uws-server reject a chunked body past their cap with an Error named 'PayloadTooLargeError'
+  function adapterRequest(path: string): Request {
+    const req = new Request(`http://localhost${path}`, {
+      method: 'POST',
+      body: '{}',
+      headers: { 'content-type': 'application/json' },
+    })
+    const error = () =>
+      Object.assign(new Error('Request body exceeded 100 byte limit'), { name: 'PayloadTooLargeError' })
+    for (const method of ['text', 'arrayBuffer']) {
+      Object.defineProperty(req, method, { value: () => Promise.reject(error()) })
+    }
+    return req
+  }
+
+  let calls = 0
+  const schema = {
+    safeParse(value: unknown) {
+      calls++
+      return { success: true as const, data: value }
+    },
+  }
+
+  @Controller('/')
+  class Ctrl {
+    @Post('/text')
+    text(ctx: RequestContext) {
+      return ctx.text()
+    }
+
+    @Post('/json')
+    json(ctx: RequestContext) {
+      return ctx.json()
+    }
+
+    @Post('/schema', { body: schema })
+    validated() {
+      return { ok: true }
+    }
+  }
+  @Module({ controllers: [Ctrl] })
+  class M {}
+
+  async function observe(path: string): Promise<{ status: number; observed: unknown }> {
+    let observed: unknown
+    const app = new Miia({ logger: false }).register(M)
+    app.use(async (_ctx, next) => {
+      try {
+        await next()
+      } catch (error) {
+        observed = error
+        throw error
+      }
+    })
+    const res = await app.fetch(adapterRequest(path))
+    return { status: res.status, observed }
+  }
+
+  for (const path of ['/text', '/json']) {
+    it(`reaches a catching middleware as PayloadTooLargeException from ctx.${path.slice(1)}()`, async () => {
+      const { status, observed } = await observe(path)
+      expect(status).toBe(413)
+      expect(observed).toBeInstanceOf(PayloadTooLargeException)
+      expect((observed as PayloadTooLargeException).message).toBe('Request body exceeded 100 byte limit')
+    })
+  }
+
+  it('answers 413 from a route body schema, which never runs', async () => {
+    calls = 0
+    const { status, observed } = await observe('/schema')
+    expect(status).toBe(413)
+    expect(observed).toBeInstanceOf(PayloadTooLargeException)
+    expect(calls).toBe(0)
+  })
+
+  it("isBodyLimitError is exported and recognises the named error and Bun's, nothing else", () => {
+    const named = Object.assign(new Error('x'), { name: 'PayloadTooLargeError' })
+    expect(isBodyLimitError(named)).toBe(true)
+    expect(isBodyLimitError(new Error('Request body exceeded maxRequestBodySize'))).toBe(true)
+    expect(isBodyLimitError(new Error('Request body exceeded the limit'))).toBe(false)
+    expect(isBodyLimitError(new PayloadTooLargeException())).toBe(false)
+    expect(isBodyLimitError({ name: 'PayloadTooLargeError', message: 'x' })).toBe(false)
+    expect(isBodyLimitError(null)).toBe(false)
   })
 })
 

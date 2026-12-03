@@ -1,16 +1,15 @@
-import { isBodyLimitError } from './body-limit.js'
 import { HttpException, UnprocessableException } from './exceptions.js'
 import type { BodyReader, Middleware, RequestContext, RouteOptions } from './types.js'
 
 /** The reader a body schema uses when no package registered one for the handler. */
 export const jsonBodyReader: BodyReader = {
   contentType: 'application/json',
-  // Malformed JSON is already a 400 HttpException and passes through, as do the
-  // adapters' body-limit errors (name 'PayloadTooLargeError') so an oversized
-  // body stays a 413. Only an unexpected read failure becomes null (-> 422).
+  // Malformed JSON is already a 400 HttpException and passes through, as does an
+  // oversized body, which ctx.text() turns into a 413 PayloadTooLargeException.
+  // Only an unexpected read failure becomes null (-> 422).
   read: (ctx) =>
     ctx.json().catch((e: unknown) => {
-      if (e instanceof HttpException || isBodyLimitError(e)) throw e
+      if (e instanceof HttpException) throw e
       return null
     }),
   commit: (ctx, data) => ctx._setBody(data),

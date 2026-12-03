@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   HttpException,
+  isBodyLimitError,
   PayloadTooLargeException,
   UnsupportedMediaTypeException,
 } from '@miiajs/core'
@@ -371,9 +372,9 @@ export function createPartStream(req: Request, options: MultipartOptions = {}): 
         pendingRead = read
         result = await read
       } catch (error) {
-        // Source errors travel untouched: the adapter body ceiling rejects with
-        // an `Error` named `PayloadTooLargeError` that core maps to 413 by name.
-        if (!released) fail(error)
+        // The adapter body ceiling rejects with an `Error` named
+        // `PayloadTooLargeError`; other source errors travel untouched.
+        if (!released) fail(isBodyLimitError(error) ? new PayloadTooLargeException(error.message) : error)
         return
       } finally {
         pendingRead = null

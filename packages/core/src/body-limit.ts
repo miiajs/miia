@@ -7,6 +7,7 @@ export const DEFAULT_BODY_LIMIT = 1_048_576
  * An oversized body as an adapter or the runtime reports it. Contract with @miiajs/node-server and
  * @miiajs/uws-server: their body streams error with an Error named 'PayloadTooLargeError' (they do not
  * depend on core, so they cannot throw PayloadTooLargeException itself); Bun rejects with a plain Error.
+ * `ctx.text()` / `ctx.json()` turn it into a PayloadTooLargeException; a body read from `ctx.req` rejects with it.
  */
 export function isBodyLimitError(error: unknown): error is Error {
   return error instanceof Error && (error.name === 'PayloadTooLargeError' || isBunBodyLimitError(error))

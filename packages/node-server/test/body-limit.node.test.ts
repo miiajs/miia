@@ -1,0 +1,65 @@
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import * as http from 'node:http'
+import * as net from 'node:net'
+import type { AddressInfo } from 'node:net'
+import { Miia, PayloadTooLargeException } from '@miiajs/core'
+import { serve } from '../dist/index.js'
+
+// Runs on Node (`bun run test:node-server`): the body stream that errors past the cap is the adapter's own.
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address() as AddressInfo
+      server.close(() => resolve(port))
+    })
+  })
+}
+
+/** No Content-Length, so node:http sends the body chunked. */
+function postChunked(port: number, path: string, body: string): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method: 'POST', path, agent: false }, (res) => {
+      let text = ''
+      res.setEncoding('latin1')
+      res.on('data', (chunk: string) => {
+        text += chunk
+      })
+      res.on('end', () => resolve({ status: res.statusCode!, body: text }))
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+    req.write(body)
+    req.end()
+  })
+}
+
+for (const mode of ['optimized', 'native'] as const) {
+  describe(`${mode} mode: a chunked body past the cap`, () => {
+    it('reaches a catching middleware as PayloadTooLargeException from ctx.text()', { timeout: 5000 }, async () => {
+      let observed: unknown
+      const app = new Miia({ logger: false, shutdownHooks: false, maxBodySize: 100 })
+      app.use(async (_ctx, next) => {
+        try {
+          await next()
+        } catch (error) {
+          observed = error
+          throw error
+        }
+      })
+      app.addRoute('POST', '/upload', (ctx) => ctx.text())
+      const port = await freePort()
+      await app.listen(port, '127.0.0.1', (options) => serve({ ...options, mode }))
+      try {
+        const res = await postChunked(port, '/upload', 'x'.repeat(500))
+        assert.equal(res.status, 413)
+        assert.ok(observed instanceof PayloadTooLargeException, `observed ${String(observed)}`)
+      } finally {
+        await app.destroy()
+      }
+    })
+  })
+}

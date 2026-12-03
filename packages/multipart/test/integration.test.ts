@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'bun:test'
-import { BODY_READERS, BodyLimit, Controller, getMeta, METHOD_MW, Miia, Module, Post, Use } from '@miiajs/core'
+import {
+  BODY_READERS,
+  BodyLimit,
+  Controller,
+  getMeta,
+  METHOD_MW,
+  Miia,
+  Module,
+  PayloadTooLargeException,
+  Post,
+  Use,
+} from '@miiajs/core'
 import type { BodyReader, Constructor, ZodLike, ZodLikeIssue } from '@miiajs/core'
 import { Multipart } from '../src/index.js'
 import type { MultipartContext } from '../src/index.js'
@@ -347,6 +358,69 @@ describe('@Multipart - body budget', () => {
     expect(over.status).toBe(413)
     expect((await over.json()).details).toEqual({ limit: 'bodyLimit' })
   })
+})
+
+describe("@Multipart - an adapter's body cap", () => {
+  @Controller('/upload')
+  class Ctrl {
+    @Post('/parts')
+    @Multipart()
+    async parts(ctx: MultipartContext) {
+      for await (const part of ctx.parts) {
+        if (part.type === 'file') await part.bytes()
+      }
+      return { ok: true }
+    }
+
+    @Post('/form')
+    @Multipart()
+    async form(ctx: MultipartContext) {
+      await ctx.form()
+      return { ok: true }
+    }
+  }
+
+  /** What node-server/uws-server hand over for a chunked body past their cap. */
+  function cappedRequest(path: string): Request {
+    const head = buildBody('bnd', [
+      { headers: ['content-disposition: form-data; name="doc"; filename="a.txt"'], body: 'x'.repeat(500) },
+    ]).subarray(0, 300)
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(head)
+        controller.error(
+          Object.assign(new Error('Request body exceeded 100 byte limit'), { name: 'PayloadTooLargeError' }),
+        )
+      },
+    })
+    const req = new Request(`http://localhost${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'multipart/form-data; boundary=bnd' },
+      body: new Uint8Array(0),
+    })
+    Object.defineProperty(req, 'body', { value: body })
+    return req
+  }
+
+  for (const path of ['/upload/parts', '/upload/form']) {
+    it(`reaches a catching middleware as PayloadTooLargeException (${path})`, async () => {
+      let observed: unknown
+      const app = bootstrap(Ctrl)
+      app.use(async (_ctx, next) => {
+        try {
+          await next()
+        } catch (error) {
+          observed = error
+          throw error
+        }
+      })
+
+      const res = await app.fetch(cappedRequest(path))
+      expect(res.status).toBe(413)
+      expect(observed).toBeInstanceOf(PayloadTooLargeException)
+      expect((observed as PayloadTooLargeException).message).toBe('Request body exceeded 100 byte limit')
+    })
+  }
 })
 
 describe('@Multipart - allowedTypes', () => {

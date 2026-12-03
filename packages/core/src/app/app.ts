@@ -1,4 +1,4 @@
-import { applyBodyCeiling, DEFAULT_BODY_LIMIT, isBodyLimitError, isBunBodyLimitError } from '../body-limit.js'
+import { applyBodyCeiling, DEFAULT_BODY_LIMIT, isBodyLimitError } from '../body-limit.js'
 import { CLOSED, Container, REQUEST_CONTEXT, requestContextReplaced, type ShutdownFailure } from '../di-container.js'
 import { DiscoveryService } from '../discovery/index.js'
 import { type AddRouteOptions, type GlobalGuardBinding, type MatchResult, Router } from '../router.js'
@@ -877,7 +877,7 @@ class Context implements RequestContext {
 
   text(): Promise<string> {
     return (this._textPromise ??= this.req.text().catch((error: unknown) => {
-      throw isBunBodyLimitError(error) ? new PayloadTooLargeException(error.message) : error
+      throw isBodyLimitError(error) ? new PayloadTooLargeException(error.message) : error
     }))
   }
 

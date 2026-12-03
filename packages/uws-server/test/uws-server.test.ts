@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import * as http from 'node:http'
 import * as net from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { HttpException, Miia } from '@miiajs/core'
+import { HttpException, Miia, PayloadTooLargeException } from '@miiajs/core'
 import { serve } from '../dist/index.js'
 
 function request(
@@ -1160,6 +1160,31 @@ describe('uws-server', () => {
       assert.equal(res.status, 413)
       assert.equal(res.body, 'PayloadTooLargeError')
     })
+
+    for (const mode of ['optimized', 'native'] as const) {
+      it(`should reach a catching middleware of Miia as PayloadTooLargeException (${mode} mode)`, async () => {
+        const port = nextPort++
+        let observed: unknown
+        const app = new Miia({ logger: false, shutdownHooks: false, maxBodySize: 100 })
+        app.use(async (_ctx, next) => {
+          try {
+            await next()
+          } catch (error) {
+            observed = error
+            throw error
+          }
+        })
+        app.addRoute('POST', '/upload', (ctx) => ctx.text())
+        await app.listen(port, '127.0.0.1', (options) => serve({ ...options, mode }))
+        try {
+          const res = await request(`http://127.0.0.1:${port}/upload`, { method: 'POST', body: 'x'.repeat(500) })
+          assert.equal(res.status, 413)
+          assert.ok(observed instanceof PayloadTooLargeException, `observed ${String(observed)}`)
+        } finally {
+          await app.destroy()
+        }
+      })
+    }
   })
 
   // ── Connection info ───────────────────────────────────────
