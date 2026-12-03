@@ -10,6 +10,7 @@ import {
   UnprocessableException,
   TooManyRequestsException,
   InternalServerException,
+  statusText,
 } from '../src/index.js'
 
 describe('HttpException', () => {
@@ -56,6 +57,51 @@ describe('HttpException', () => {
   it('toJSON should fallback to "Error" for unknown status codes', () => {
     const err = new HttpException(418, "I'm a teapot")
     expect(err.toJSON().error).toBe('Error')
+  })
+
+  it('toJSON should name every registered status', () => {
+    expect(new HttpException(501, 'x').toJSON().error).toBe('Not Implemented')
+    expect(new HttpException(504, 'x').toJSON().error).toBe('Gateway Timeout')
+    expect(new HttpException(408, 'x').toJSON().error).toBe('Request Timeout')
+    expect(new HttpException(410, 'x').toJSON().error).toBe('Gone')
+    expect(new HttpException(451, 'x').toJSON().error).toBe('Unavailable For Legal Reasons')
+    expect(new HttpException(299, 'x').toJSON().error).toBe('Error')
+  })
+})
+
+describe('statusText', () => {
+  it('gives the phrase of a registered status', () => {
+    expect(statusText(100)).toBe('Continue')
+    expect(statusText(103)).toBe('Early Hints')
+    expect(statusText(226)).toBe('IM Used')
+    expect(statusText(308)).toBe('Permanent Redirect')
+    expect(statusText(421)).toBe('Misdirected Request')
+    expect(statusText(428)).toBe('Precondition Required')
+    expect(statusText(431)).toBe('Request Header Fields Too Large')
+    expect(statusText(501)).toBe('Not Implemented')
+    expect(statusText(504)).toBe('Gateway Timeout')
+    expect(statusText(511)).toBe('Network Authentication Required')
+  })
+
+  it('keeps the phrases it already had', () => {
+    expect(statusText(400)).toBe('Bad Request')
+    expect(statusText(405)).toBe('Method Not Allowed')
+    expect(statusText(413)).toBe('Payload Too Large')
+    expect(statusText(422)).toBe('Unprocessable Entity')
+    expect(statusText(429)).toBe('Too Many Requests')
+    expect(statusText(503)).toBe('Service Unavailable')
+  })
+
+  it('gives "Error" for anything the registry does not assign', () => {
+    expect(statusText(306)).toBe('Error')
+    expect(statusText(418)).toBe('Error')
+    expect(statusText(299)).toBe('Error')
+    expect(statusText(600)).toBe('Error')
+    expect(statusText(Number.NaN)).toBe('Error')
+    expect(statusText(404.5)).toBe('Error')
+    expect(statusText('constructor' as unknown as number)).toBe('Error')
+    expect(statusText('toString' as unknown as number)).toBe('Error')
+    expect(statusText('__proto__' as unknown as number)).toBe('Error')
   })
 })
 

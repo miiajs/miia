@@ -79,6 +79,7 @@ export {
   UnprocessableException,
   TooManyRequestsException,
   InternalServerException,
+  statusText,
 } from './exceptions.js'
 
 // Body limit

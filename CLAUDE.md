@@ -269,7 +269,7 @@ Semantics to remember:
 
 ### Exceptions: HttpException hierarchy
 
-Base `HttpException(statusCode, message, details?)` with `.toJSON()`. Derived classes:
+Base `HttpException(statusCode, message, details?)` with `.toJSON()` (`{ statusCode, error, message, details? }`). `error` comes from the exported `statusText(code)`: the phrase of every code the IANA registry assigns (RFC 9110's, but `Payload Too Large` for 413 and `Unprocessable Entity` for 422), `'Error'` for anything else - 306, 418, an unassigned code, a non-number (the table is prototype-less). Derived classes:
 - `BadRequestException` (400), `UnauthorizedException` (401), `ForbiddenException` (403)
 - `NotFoundException` (404), `ConflictException` (409), `PayloadTooLargeException` (413)
 - `UnsupportedMediaTypeException` (415), `UnprocessableException` (422), `TooManyRequestsException` (429)
