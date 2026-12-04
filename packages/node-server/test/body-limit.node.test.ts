@@ -63,3 +63,53 @@ for (const mode of ['optimized', 'native'] as const) {
     })
   })
 }
+
+for (const mode of ['optimized', 'native'] as const) {
+  describe(`${mode} mode: a chunked body against a route limit below the ceiling`, () => {
+    /** A route limited to 1000 bytes next to one that lifts the ceiling to 1 MiB. */
+    async function listen(maxBodySize: number | false) {
+      const app = new Miia({ logger: false, shutdownHooks: false, maxBodySize })
+      app.addRoute('POST', '/small', async (ctx) => ({ len: (await ctx.text()).length }), { bodyLimit: 1000 })
+      app.addRoute('POST', '/big', async (ctx) => ({ len: (await ctx.text()).length }), { bodyLimit: 1_048_576 })
+      const port = await freePort()
+      await app.listen(port, '127.0.0.1', (options) => serve({ ...options, mode }))
+      return { app, port }
+    }
+
+    it('answers 413 past the route limit', { timeout: 5000 }, async () => {
+      const { app, port } = await listen(1000)
+      try {
+        const over = await postChunked(port, '/small', 'x'.repeat(5000))
+        assert.equal(over.status, 413)
+        assert.equal(JSON.parse(over.body).message, 'Request body exceeded 1000 byte limit')
+        const big = await postChunked(port, '/big', 'x'.repeat(5000))
+        assert.equal(big.status, 200)
+        assert.deepEqual(JSON.parse(big.body), { len: 5000 })
+      } finally {
+        await app.destroy()
+      }
+    })
+
+    it('delivers a body under the route limit', { timeout: 5000 }, async () => {
+      const { app, port } = await listen(1000)
+      try {
+        const res = await postChunked(port, '/small', 'x'.repeat(900))
+        assert.equal(res.status, 200)
+        assert.deepEqual(JSON.parse(res.body), { len: 900 })
+      } finally {
+        await app.destroy()
+      }
+    })
+
+    it('holds a route limit when maxBodySize is false', { timeout: 5000 }, async () => {
+      const { app, port } = await listen(false)
+      try {
+        const res = await postChunked(port, '/small', 'x'.repeat(5000))
+        assert.equal(res.status, 413)
+        assert.equal(JSON.parse(res.body).message, 'Request body exceeded 1000 byte limit')
+      } finally {
+        await app.destroy()
+      }
+    })
+  })
+}

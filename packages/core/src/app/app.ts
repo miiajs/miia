@@ -1,4 +1,10 @@
-import { applyBodyCeiling, DEFAULT_BODY_LIMIT, isBodyLimitError } from '../body-limit.js'
+import {
+  applyBodyCeiling,
+  DEFAULT_BODY_LIMIT,
+  hasUncountedBody,
+  isBodyLimitError,
+  limitedRequest,
+} from '../body-limit.js'
 import { CLOSED, Container, REQUEST_CONTEXT, requestContextReplaced, type ShutdownFailure } from '../di-container.js'
 import { DiscoveryService } from '../discovery/index.js'
 import { type AddRouteOptions, type GlobalGuardBinding, type MatchResult, Router } from '../router.js'
@@ -87,11 +93,12 @@ export interface MiiaOptions {
    * disables the default limit and the adapter-level cap.
    *
    * Declared Content-Length is checked in core after route matching against
-   * the per-route limit. A chunked body is counted as it arrives: core hands
-   * the matched route's limit to whichever adapter owns the stream, and only
-   * an adapter without that slot falls back to the ceiling,
-   * `max(maxBodySize, all @BodyLimit values)` - enforced natively on Bun
-   * (`maxRequestBodySize`) and via a counting stream wrapper on Deno.
+   * the per-route limit. A chunked body is counted as it arrives against the
+   * matched route's limit: core hands it to the adapter that owns the stream,
+   * or wraps the body of a runtime's own Request in a counter. Before routing
+   * the ceiling, `max(maxBodySize, all @BodyLimit values)`, is what holds -
+   * enforced natively on Bun (`maxRequestBodySize`), via a counting stream
+   * wrapper on Deno and by the server adapters.
    *
    * @default 1_048_576 (1 MiB)
    */
@@ -169,6 +176,8 @@ export class Miia {
   private initPromise?: Promise<void>
   private compiledGlobalPipeline?: Pipeline
   private closeServer?: () => void | Promise<void>
+  /** The `maxRequestBodySize` listen() gave Bun.serve, undefined when it gave none: a route limit as large is Bun's. */
+  private bunBodyCeiling?: number
   private logger: Logger
   /** The global logger this app put in place of `previous`, handed back by destroy(). */
   private installedLogger?: { installed: LoggerService; previous: LoggerService }
@@ -400,6 +409,7 @@ export class Miia {
           // When disabled, omit the option - Bun's own default (128MB) applies.
           ...(ceiling !== false ? { maxRequestBodySize: ceiling } : {}),
         })
+        this.bunBodyCeiling = ceiling === false ? undefined : ceiling
         this.closeServer = () => server.stop()
       } else if ('Deno' in globalThis) {
         const server = globalThis.Deno.serve(
@@ -586,7 +596,7 @@ export class Miia {
    */
   private runMatched(matched: MatchResult, ctx: Context, method: string): unknown {
     if (method !== 'GET' && method !== 'HEAD' && matched.bodyLimit !== false) {
-      const tooLarge = this.checkBodyLimit(ctx.req, matched.bodyLimit)
+      const tooLarge = this.checkBodyLimit(ctx, matched.bodyLimit)
       if (tooLarge) throw tooLarge
     }
 
@@ -737,16 +747,22 @@ export class Miia {
   }
 
   /**
-   * Rejects a body that declares too much, and hands the route's limit to the
-   * adapter for one that declares nothing.
+   * Rejects a body that declares too much, and makes the route's limit hold
+   * for one that declares nothing.
    *
    * A chunked body has no length to check, so the limit can only be enforced
-   * as the bytes arrive - and only by whoever owns the stream. Adapters that
-   * build the body themselves expose a `_bodyLimit` slot for exactly that;
-   * the write narrows what they already hold, never widens it. A runtime whose
-   * request is a real `Request` has no slot, and keeps the adapter ceiling.
+   * as the bytes arrive - by whoever owns the stream. Adapters that build the
+   * body themselves expose a `_bodyLimit` slot for exactly that; the write
+   * narrows what they already hold, never widens it. The runtime's own
+   * `Request` has no slot: its body is wrapped in a counter, and `ctx.req`
+   * becomes the wrapper. Left as they are: a body read or locked before
+   * routing, which only the ceiling holds, an object that is not a `Request`,
+   * and on Bun a route whose limit is the cap Bun.serve already enforces.
    */
-  private checkBodyLimit(req: Request, limit: number): PayloadTooLargeException | null {
+  private checkBodyLimit(ctx: Context, limit: number): PayloadTooLargeException | null {
+    const req = ctx.req
+    // Read ahead of any wrap: Bun drops the implicit multipart Content-Type of a
+    // FormData request rebuilt with another body before its headers were read
     const cl = req.headers.get('content-length')
     // NaN comparisons are false, so a malformed Content-Length is not rejected
     // on its face - it falls through to the byte count below.
@@ -755,9 +771,15 @@ export class Miia {
       return new PayloadTooLargeException(`Request body of ${cl} bytes exceeds the ${limit} byte limit`)
     }
 
-    if (!(declared >= 0) && '_bodyLimit' in req && !req.bodyUsed) {
-      const owned = req as Request & { _bodyLimit: number | null }
-      owned._bodyLimit = Math.min(owned._bodyLimit ?? Number.POSITIVE_INFINITY, limit)
+    if (!(declared >= 0)) {
+      if ('_bodyLimit' in req) {
+        if (!req.bodyUsed) {
+          const owned = req as Request & { _bodyLimit: number | null }
+          owned._bodyLimit = Math.min(owned._bodyLimit ?? Number.POSITIVE_INFINITY, limit)
+        }
+      } else if (limit < (this.bunBodyCeiling ?? Number.POSITIVE_INFINITY) && hasUncountedBody(req)) {
+        ctx._limitBody(limit)
+      }
     }
     return null
   }
@@ -885,6 +907,19 @@ class Context implements RequestContext {
     this._jsonPromise = Promise.resolve(value)
   }
 
+  /**
+   * The body counted against `limit` from here on: `req` becomes a copy whose `_conn` answers for the original, since
+   * Bun's `requestIP()` knows only that one and adapters and TestApp put `_conn` on it. @internal
+   */
+  _limitBody(limit: number): void {
+    const original = this.req
+    const env = this._env
+    let conn: ConnInfo | undefined
+    const limited = limitedRequest(original, limit)
+    Object.defineProperty(limited, '_conn', { get: () => (conn ??= resolveConn(original, env)) })
+    this.req = limited
+  }
+
   resolve<T>(token: Token<T> | AbstractConstructor<T>): T {
     return this._container.resolveInRequest(token, this)
   }
@@ -901,8 +936,8 @@ type FetchHandler = (req: Request, info?: unknown) => Response | Promise<Respons
 
 /**
  * The app's fetch as listen() hands it to Deno. Deno.serve has no body size option, so a chunked body (no
- * Content-Length) is capped at `ceiling` by re-wrapping the request with a counting stream. Deno hands a GET or a HEAD
- * no body, so they go to the app as they are.
+ * Content-Length) is capped at `ceiling` by re-wrapping the request with a counting stream, whose `_bodyLimit` core
+ * narrows to the matched route's own limit. Deno hands a GET or a HEAD no body, so they go to the app as they are.
  * @internal Exported for tests, not from the package.
  */
 export function denoListenFetch(fetch: FetchHandler, ceiling: number | false): FetchHandler {

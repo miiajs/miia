@@ -359,6 +359,7 @@ function createRequestProxy(
   query: string,
   address: string,
   remotePort: number | undefined,
+  bodyLimit: number | null,
 ): Request {
   const proxy = Object.create(requestProto)
   proxy._method = method
@@ -375,6 +376,7 @@ function createRequestProxy(
   proxy._bodyBuffer = null
   proxy._bodyStream = null
   proxy._bodyUsed = false
+  proxy._bodyLimit = bodyLimit
   proxy._ac = null
   proxy._real = null
   proxy._aborted = false
@@ -542,9 +544,10 @@ export interface ServeOptions {
    *  @default 262144 (256KB) */
   bodyHighWaterMark?: number
   /** Max request body size in bytes. A larger declared Content-Length gets an immediate
-   *  413 response (handler never runs); chunked bodies error mid-stream past the cap
-   *  (the body stream rejects with an Error named 'PayloadTooLargeError', which
-   *  @miiajs/core maps to a 413). `false` disables the cap. Miia passes its computed
+   *  413 response (handler never runs); chunked bodies error mid-stream past the cap,
+   *  or past the lower limit @miiajs/core writes to the request's `_bodyLimit` for the
+   *  matched route (the body stream rejects with an Error named 'PayloadTooLargeError',
+   *  which @miiajs/core maps to a 413). `false` disables the cap. Miia passes its computed
    *  ceiling automatically via `app.listen(port, serve)`. @default 1048576 (1MB) */
   maxBodySize?: number | false
   /** Logger for unhandled handler errors. Defaults to `console`. Miia passes its internal logger automatically when used via `app.listen(port, hostname, serve)`. */
@@ -638,6 +641,12 @@ export const serve = async ({
     }
 
     const shouldBuffer = !native && hasBody && contentLength >= 0 && contentLength <= bufferThreshold
+    // A body with no valid Content-Length is capped in-stream at the request's `_bodyLimit`: the cap to start with
+    // (null for none), narrowed by @miiajs/core to the matched route's own limit. uWS enforces the framing of a
+    // declared length, and an oversized one was refused above. `!(contentLength >= 0)`, not `< 0`: a malformed header
+    // yields NaN, for which both the early 413 and `< 0` are false.
+    const unframed = hasBody && !(contentLength >= 0)
+    const bodyLimit = unframed && maxBodySize !== false ? maxBodySize : null
 
     let body: ReadableStream<Uint8Array> | undefined
     let bodyController: ReadableStreamDefaultController<Uint8Array> | undefined
@@ -652,6 +661,8 @@ export const serve = async ({
     let writing = false
     // The reader of a streamed response body - a client gone while it waits for the source cancels the source
     let reading: ReadableStreamDefaultReader<unknown> | null = null
+    // Assigned below, before uWS can deliver a chunk; holds the `_bodyLimit` the chunks are counted against
+    let request: Request
 
     if (shouldBuffer) {
       // ── Buffer path: small body accumulated natively in C++ ──
@@ -672,33 +683,29 @@ export const serve = async ({
       bodyPromise.catch(() => {}) // prevent unhandled rejection if handler never reads body
     } else if (hasBody) {
       // ── Stream path: large body, no Content-Length, or native mode ──
-      // Chunked bodies (no CL) are capped in-stream: uWS enforces CL framing
-      // for valid declared lengths, and oversized ones were pre-checked above.
-      // `!(contentLength >= 0)`, not `< 0`: a malformed header yields NaN, for
-      // which both the early 413 and `< 0` are false.
-      const streamLimit = maxBodySize !== false && !(contentLength >= 0) ? maxBodySize : -1
       let received = 0
       body = new ReadableStream<Uint8Array>(
         {
           start(controller) {
             bodyController = controller
             res.onData((chunk: ArrayBuffer, isLast: boolean) => {
-              if (bodyClosed) return // already errored on limit - ignore remaining chunks
-              if (streamLimit >= 0) {
-                received += chunk.byteLength
-                if (received > streamLimit) {
-                  // Set BEFORE controller.error: the onAborted handlers guard on
-                  // !bodyClosed, so this prevents a double-error on the controller.
-                  bodyClosed = true
-                  const err = new Error(`Request body exceeded ${streamLimit} byte limit`)
-                  err.name = 'PayloadTooLargeError' // mapped to 413 by @miiajs/core
-                  try {
-                    controller.error(err)
-                  } catch {
-                    /* already closed */
-                  }
-                  return
+              // Errored on the limit already, or refused in native mode (no request then): drop the rest
+              if (bodyClosed) return
+              // Counted whatever the limit: what arrived before core narrowed it counts too
+              received += chunk.byteLength
+              const limit = unframed ? (request as Request & { _bodyLimit: number | null })._bodyLimit : null
+              if (limit !== null && received > limit) {
+                // Set BEFORE controller.error: the onAborted handlers guard on
+                // !bodyClosed, so this prevents a double-error on the controller.
+                bodyClosed = true
+                const err = new Error(`Request body exceeded ${limit} byte limit`)
+                err.name = 'PayloadTooLargeError' // mapped to 413 by @miiajs/core
+                try {
+                  controller.error(err)
+                } catch {
+                  /* already closed */
                 }
+                return
               }
               if (chunk.byteLength > 0) {
                 // Must copy - uWS reuses the underlying ArrayBuffer memory
@@ -738,8 +745,6 @@ export const serve = async ({
 
     // ── 3. Create request + register onAborted (BEFORE dispatch!) ─
 
-    let request: Request
-
     if (native) {
       const target = query ? `${path}?${query}` : path
       const ac = new AbortController()
@@ -760,6 +765,7 @@ export const serve = async ({
         return
       }
       ;(request as any)._conn = connInfo(address, remotePort)
+      if (unframed) (request as any)._bodyLimit = bodyLimit
       res.onAborted(() => {
         aborted = true
         wake?.()
@@ -788,6 +794,7 @@ export const serve = async ({
         query,
         address,
         remotePort,
+        bodyLimit,
       )
       res.onAborted(() => {
         aborted = true

@@ -210,9 +210,12 @@ export interface ListenInfo {
    * `@BodyLimit` values), or `false` when limits are disabled. Adapters fall
    * back to their own 1 MiB default when undefined (standalone serve() usage).
    *
-   * It is a ceiling, not the last word: for a body with no declared length,
-   * core narrows an adapter's `_bodyLimit` to the matched route's own limit
-   * once routing has happened, and never widens what the adapter already set.
+   * It is a ceiling, not the last word: for a body with no valid declared
+   * length, core narrows the request's `_bodyLimit` (null for no cap) to the
+   * matched route's own limit once routing has happened, and never widens what
+   * the adapter already set. An adapter that owns the body stream puts the slot
+   * on every such request, under `false` too; a real `Request` without one has
+   * its body wrapped in core's own counter instead.
    */
   maxBodySize?: number | false
 }

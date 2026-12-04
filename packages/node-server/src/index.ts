@@ -31,7 +31,8 @@
  * - **Streamed** - a larger or chunked body goes through a lazily created
  *   GlobalRequest backed by `incomingBody()`; a chunked one is capped in-stream
  *   at `_bodyLimit` (the adapter ceiling, narrowed by @miiajs/core to the route's
- *   own limit before the body is first read).
+ *   own limit before the body is first read). In native mode the real Request
+ *   carries the same slot, read as the body arrives.
  * - **Early 413** - a declared Content-Length over `maxBodySize` is answered
  *   before the handler runs, and the body is drained.
  * - Body can only be consumed once (Web API spec).
@@ -245,7 +246,12 @@ const requestProto: Record<string | symbol, any> = {
           let stream = incomingBody(this._incoming) as any
           if (this._bodyLimit !== null) {
             const incoming = this._incoming
-            stream = limitStream(stream, this._bodyLimit, () => drainIncoming(incoming))
+            const limit: number = this._bodyLimit
+            stream = limitStream(
+              stream,
+              () => limit,
+              () => drainIncoming(incoming),
+            )
           }
           init.body = stream
           ;(init as any).duplex = 'half'
@@ -932,16 +938,17 @@ function incomingBody(incoming: IncomingMessage, onCancel?: () => void): Readabl
 }
 
 /**
- * Caps a body stream at `limit` bytes. On exceed, errors only the
- * consumer-facing side (req.text()/json() reject with PayloadTooLargeError)
- * WITHOUT cancelling the source: a body over the cap gets its 413 with
- * `Connection: close` (closeIfBodyUnread), which a cancel would turn off.
- * `onExceed` (drainIncoming) disposes of the connection instead - after the
- * response is written.
+ * Caps a body stream at `limit()` bytes, null for no cap - read on every
+ * chunk, so a limit lowered while the body arrives counts what came before.
+ * On exceed, errors only the consumer-facing side (req.text()/json() reject
+ * with PayloadTooLargeError) WITHOUT cancelling the source: a body over the
+ * cap gets its 413 with `Connection: close` (closeIfBodyUnread), which a
+ * cancel would turn off. `onExceed` (drainIncoming) disposes of the
+ * connection instead - after the response is written.
  */
 function limitStream(
   source: ReadableStream<Uint8Array>,
-  limit: number,
+  limitOf: () => number | null,
   onExceed: () => void,
 ): ReadableStream<Uint8Array> {
   let total = 0
@@ -954,7 +961,8 @@ function limitStream(
         return
       }
       total += value.byteLength
-      if (total > limit) {
+      const limit = limitOf()
+      if (limit !== null && total > limit) {
         controller.error(payloadTooLargeError(limit))
         reader.releaseLock()
         onExceed()
@@ -1270,24 +1278,35 @@ function toWebRequest(
 
   const method = (nodeReq.method ?? 'GET').toUpperCase()
   const hasBody = method !== 'GET' && method !== 'HEAD'
+  const cl = nodeReq.headers['content-length']
+  // As @miiajs/core reads it: a malformed Content-Length is no length
+  const unframed = hasBody && !((cl === undefined ? Number.NaN : +cl) >= 0)
 
   // No close listener here to drain a body, as the optimized listener has for every one: only a cancel needs it
   let body = hasBody
     ? (incomingBody(nodeReq, () => nodeRes.once('close', () => drainIncoming(nodeReq))) as any)
     : undefined
-  // Cap chunked bodies in-stream (no Content-Length to pre-check; oversized
-  // declared lengths were already rejected in the listener).
-  if (body && maxBodySize !== false && nodeReq.headers['content-length'] == null) {
-    body = limitStream(body, maxBodySize, () => drainIncoming(nodeReq))
+  // A chunked body is capped in-stream at the request's `_bodyLimit` (null for no cap): the ceiling to start with,
+  // narrowed by @miiajs/core to the matched route's own limit. Oversized declared lengths were already rejected in
+  // the listener. The slot is there without a ceiling too, so core never wraps the body in a counter of its own,
+  // which would cancel the source on exceed.
+  let request: (Request & { _bodyLimit?: number | null }) | undefined
+  if (unframed) {
+    body = limitStream(
+      body,
+      () => request?._bodyLimit ?? null,
+      () => drainIncoming(nodeReq),
+    )
   }
 
-  const request = toRequest(`http://${host}${target}`, target, {
+  request = toRequest(`http://${host}${target}`, target, {
     method,
     headers,
     body,
     // @ts-expect-error - duplex is required for streaming bodies in Node 20+
     duplex: hasBody ? 'half' : undefined,
   })
+  if (unframed) request._bodyLimit = maxBodySize === false ? null : maxBodySize
 
   const socket = nodeReq.socket
   ;(request as any)._conn = {

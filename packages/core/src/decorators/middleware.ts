@@ -61,9 +61,9 @@ export const SkipGuard = createDecorator<[first: Guard | Function, ...rest: (Gua
  * yields a 413 PayloadTooLargeException before the handler runs.
  *
  * A chunked body (no Content-Length) has nothing to check up front, so the
- * limit is handed to the adapter after routing and counted as the bytes
- * arrive. `@miiajs/node-server` honours it; a runtime whose request is a real
- * `Request` - Bun, Deno, `app.fetch` - keeps the adapter ceiling instead.
+ * limit is counted as the bytes arrive, after routing: by the adapter that
+ * owns the body stream, or by a counter core wraps around the body of a
+ * runtime's own `Request` - Bun, Deno, `app.fetch`.
  */
 export const BodyLimit = createDecorator<[bytes: number]>((context, bytes) => {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {

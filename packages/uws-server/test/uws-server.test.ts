@@ -1184,6 +1184,86 @@ describe('uws-server', () => {
           await app.destroy()
         }
       })
+
+      describe(`a route limit below the ceiling (${mode} mode)`, () => {
+        /** A route limited to 1000 bytes next to one that lifts the ceiling to 1 MiB. */
+        async function listen(maxBodySize: number | false, before?: () => Promise<void>) {
+          const port = nextPort++
+          const app = new Miia({ logger: false, shutdownHooks: false, maxBodySize })
+          if (before) {
+            app.use(async (_ctx, next) => {
+              await before()
+              await next()
+            })
+          }
+          app.addRoute('POST', '/small', async (ctx) => ({ len: (await ctx.text()).length }), { bodyLimit: 1000 })
+          app.addRoute('POST', '/big', async (ctx) => ({ len: (await ctx.text()).length }), { bodyLimit: 1_048_576 })
+          await app.listen(port, '127.0.0.1', (options) => serve({ ...options, mode }))
+          return { app, port }
+        }
+
+        it('should answer a chunked body over the route limit with 413', { timeout: 5000 }, async () => {
+          const { app, port } = await listen(1000)
+          try {
+            const over = await request(`http://127.0.0.1:${port}/small`, { method: 'POST', body: 'x'.repeat(5000) })
+            assert.equal(over.status, 413)
+            assert.equal(JSON.parse(over.body).message, 'Request body exceeded 1000 byte limit')
+            const big = await request(`http://127.0.0.1:${port}/big`, { method: 'POST', body: 'x'.repeat(5000) })
+            assert.equal(big.status, 200)
+            assert.deepEqual(JSON.parse(big.body), { len: 5000 })
+          } finally {
+            await app.destroy()
+          }
+        })
+
+        it('should deliver a chunked body under the route limit', { timeout: 5000 }, async () => {
+          const { app, port } = await listen(1000)
+          try {
+            const res = await request(`http://127.0.0.1:${port}/small`, { method: 'POST', body: 'x'.repeat(900) })
+            assert.equal(res.status, 200)
+            assert.deepEqual(JSON.parse(res.body), { len: 900 })
+          } finally {
+            await app.destroy()
+          }
+        })
+
+        it('should hold a route limit when maxBodySize is false', { timeout: 5000 }, async () => {
+          const { app, port } = await listen(false)
+          try {
+            const res = await request(`http://127.0.0.1:${port}/small`, { method: 'POST', body: 'x'.repeat(5000) })
+            assert.equal(res.status, 413)
+            assert.equal(JSON.parse(res.body).message, 'Request body exceeded 1000 byte limit')
+          } finally {
+            await app.destroy()
+          }
+        })
+
+        it('should count the bytes that arrived before routing narrowed the limit', { timeout: 5000 }, async () => {
+          let release = () => {}
+          const routed = new Promise<void>((resolve) => {
+            release = resolve
+          })
+          // No ceiling: the slot starts empty, and only the route's limit counts
+          const { app, port } = await listen(false, () => routed)
+          const { socket, readResponse } = await connectRaw(port)
+          try {
+            socket.write(
+              'POST /small HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n' +
+                `320\r\n${'a'.repeat(800)}\r\n`,
+            )
+            await sleep(50)
+            release()
+            await sleep(50)
+            socket.write(`320\r\n${'b'.repeat(800)}\r\n0\r\n\r\n`)
+            const res = await readResponse()
+            assert.equal(res.status, 413)
+            assert.equal(JSON.parse(res.body).message, 'Request body exceeded 1000 byte limit')
+          } finally {
+            socket.destroy()
+            await app.destroy()
+          }
+        })
+      })
     }
   })
 

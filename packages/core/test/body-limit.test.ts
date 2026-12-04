@@ -3,6 +3,7 @@ import { Miia } from '../src/app/index.js'
 import { Controller, Module, Get, Post, BodyLimit, Use } from '../src/decorators/index.js'
 import { PayloadTooLargeException } from '../src/exceptions.js'
 import { countingLimitStream, applyBodyCeiling, DEFAULT_BODY_LIMIT } from '../src/body-limit.js'
+import { denoListenFetch } from '../src/app/app.js'
 import { isBodyLimitError } from '../src/index.js'
 import type { Middleware, RequestContext } from '../src/types.js'
 
@@ -317,12 +318,13 @@ describe('body limit - adapter error contract', () => {
 })
 
 describe('body limit - Bun maxRequestBodySize error', () => {
-  // Bun rejects every body read past maxRequestBodySize with a plain Error.
+  // Bun rejects every body read past maxRequestBodySize with a plain Error. The Content-Length keeps core from
+  // wrapping the body, as it does not for a route whose limit is Bun's own cap.
   function bunRequest(path: string, message = 'Request body exceeded maxRequestBodySize'): Request {
     const req = new Request(`http://localhost${path}`, {
       method: 'POST',
       body: '{}',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', 'content-length': '2' },
     })
     for (const method of ['text', 'arrayBuffer']) {
       Object.defineProperty(req, method, { value: () => Promise.reject(new Error(message)) })
@@ -426,7 +428,8 @@ describe('body limit - Bun maxRequestBodySize error', () => {
 })
 
 describe("body limit - an adapter's PayloadTooLargeError read through ctx", () => {
-  // node-server/uws-server reject a chunked body past their cap with an Error named 'PayloadTooLargeError'
+  // node-server/uws-server reject a chunked body past their cap with an Error named 'PayloadTooLargeError'; their
+  // requests carry the `_bodyLimit` slot, so core leaves the body to them
   function adapterRequest(path: string): Request {
     const req = new Request(`http://localhost${path}`, {
       method: 'POST',
@@ -438,7 +441,7 @@ describe("body limit - an adapter's PayloadTooLargeError read through ctx", () =
     for (const method of ['text', 'arrayBuffer']) {
       Object.defineProperty(req, method, { value: () => Promise.reject(error()) })
     }
-    return req
+    return Object.assign(req, { _bodyLimit: 100 })
   }
 
   let calls = 0
@@ -596,7 +599,7 @@ describe('body limit - narrowing the adapter slot on a chunked body', () => {
     expect(req._bodyLimit).toBeNull()
   })
 
-  it('touches nothing on a runtime whose request has no slot', async () => {
+  it("wraps the body of a runtime's own request, which has no slot, in a counter that has one", async () => {
     const req = new Request('http://localhost/tight', {
       method: 'POST',
       body: new ReadableStream<Uint8Array>({
@@ -606,9 +609,17 @@ describe('body limit - narrowing the adapter slot on a chunked body', () => {
       }),
       duplex: 'half',
     } as RequestInit)
-    const res = await build().fetch(req)
+    let seen: Request | undefined
+    const app = build()
+    app.use(async (ctx, next) => {
+      await next()
+      seen = ctx.req
+    })
+    const res = await app.fetch(req)
     expect(res.status).toBe(200)
     expect('_bodyLimit' in req).toBe(false)
+    expect(seen).not.toBe(req)
+    expect((seen as Request & { _bodyLimit: number })._bodyLimit).toBe(4096)
   })
 
   it('does not narrow when the app disables the limit', async () => {
@@ -636,6 +647,219 @@ describe('body limit - narrowing the adapter slot on a chunked body', () => {
     app.use(passthrough)
     await app.fetch(req)
     expect(req._bodyLimit).toBe(4096)
+  })
+})
+
+describe("body limit - a chunked body on a runtime's own Request", () => {
+  const KB = 1024
+
+  /** A body with no Content-Length, as a chunked upload reaches Bun, Deno or `app.fetch`: a JSON string of `size` bytes. */
+  function chunked(path: string, size: number): Request {
+    const bytes = new TextEncoder().encode(JSON.stringify('x'.repeat(size - 2)))
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < bytes.byteLength; i += 256) controller.enqueue(bytes.subarray(i, i + 256))
+        controller.close()
+      },
+    })
+    return new Request(`http://localhost${path}`, { method: 'POST', body, duplex: 'half' } as RequestInit)
+  }
+
+  const passthrough = {
+    safeParse(value: unknown) {
+      return { success: true as const, data: value }
+    },
+  }
+
+  @Controller('/')
+  @BodyLimit(KB)
+  class Ctrl {
+    @Post('/json')
+    async json(ctx: RequestContext) {
+      return { len: (await ctx.json<string>()).length }
+    }
+
+    @Post('/text')
+    async text(ctx: RequestContext) {
+      return { len: (await ctx.text()).length }
+    }
+
+    @Post('/raw')
+    async raw(ctx: RequestContext) {
+      return { len: (await ctx.req.arrayBuffer()).byteLength }
+    }
+
+    @Post('/stream')
+    async stream(ctx: RequestContext) {
+      let len = 0
+      for await (const chunk of ctx.req.body!) len += chunk.byteLength
+      return { len }
+    }
+
+    @Post('/schema', { body: passthrough })
+    async schema(ctx: RequestContext) {
+      return { len: (await ctx.json<string>()).length }
+    }
+
+    @Post('/peek')
+    peek(ctx: RequestContext) {
+      return { slot: '_bodyLimit' in ctx.req }
+    }
+
+    @Post('/ip')
+    ip(ctx: RequestContext) {
+      return { ip: ctx.ip, port: ctx.conn.remotePort, slot: '_bodyLimit' in ctx.req }
+    }
+  }
+  @Module({ controllers: [Ctrl] })
+  class M {}
+
+  const lengths: Record<string, number> = { '/json': 98, '/text': 100, '/raw': 100, '/stream': 100, '/schema': 98 }
+
+  for (const global of [false, true]) {
+    const build = () => {
+      const app = new Miia({ logger: false }).register(M)
+      if (global) app.use((_ctx, next) => next())
+      return app
+    }
+    for (const path of Object.keys(lengths)) {
+      it(`holds ${path.slice(1)} to the route's limit${global ? ' under a global middleware' : ''}`, async () => {
+        const over = await build().fetch(chunked(path, 4 * KB))
+        expect(over.status).toBe(413)
+        expect((await over.json()).message).toBe(`Request body exceeded ${KB} byte limit`)
+
+        const under = await build().fetch(chunked(path, 100))
+        expect(under.status).toBe(200)
+        expect(await under.json()).toEqual({ len: lengths[path] })
+      })
+    }
+  }
+
+  /** The app's answer, and what `ctx.req` was once the route had run. */
+  async function observe(
+    req: Request,
+    before?: (ctx: RequestContext) => unknown,
+  ): Promise<{ res: Response; seen: Request }> {
+    let seen: Request | undefined
+    const app = new Miia({ logger: false }).register(M)
+    app.use(async (ctx, next) => {
+      await before?.(ctx)
+      await next()
+      seen = ctx.req
+    })
+    const res = await app.fetch(req)
+    return { res, seen: seen! }
+  }
+
+  it('keeps ctx.ip from the connection an adapter or TestApp injected', async () => {
+    const req = Object.assign(chunked('/ip', 10), { _conn: { remoteAddress: '10.0.0.1', remotePort: 4321 } })
+    const res = await new Miia({ logger: false }).register(M).fetch(req)
+    expect(await res.json()).toEqual({ ip: '10.0.0.1', port: 4321, slot: true })
+  })
+
+  it("keeps ctx.ip from Bun's server, which knows only the original request", async () => {
+    const req = chunked('/ip', 10)
+    const env = {
+      requestIP: (r: Request) => (r === req ? { address: '10.0.0.2', port: 4321, family: 'IPv4' } : null),
+    }
+    const res = await new Miia({ logger: false }).register(M).fetch(req, env)
+    expect(await res.json()).toEqual({ ip: '10.0.0.2', port: 4321, slot: true })
+  })
+
+  it('leaves a body a global middleware read before routing as it is', async () => {
+    const req = chunked('/peek', 4 * KB)
+    const { res, seen } = await observe(req, async (ctx) => {
+      await ctx.req.text()
+    })
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ slot: false })
+    expect(seen).toBe(req)
+  })
+
+  it('leaves a body a global middleware locked before routing as it is', async () => {
+    const req = chunked('/peek', 4 * KB)
+    const { res, seen } = await observe(req, (ctx) => {
+      ctx.req.body!.getReader()
+    })
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ slot: false })
+    expect(seen).toBe(req)
+  })
+
+  it('leaves a request with a Content-Length as it is', async () => {
+    const req = new Request('http://localhost/peek', {
+      method: 'POST',
+      body: '"x"',
+      headers: { 'content-length': '3' },
+    })
+    const { res, seen } = await observe(req)
+    expect(await res.json()).toEqual({ slot: false })
+    expect(seen).toBe(req)
+  })
+
+  it('leaves an object that is not a Request alone, even with Request.prototype in its chain', async () => {
+    for (const proto of [Object.prototype, Request.prototype]) {
+      // Own data properties: Request.prototype has getters of the same names
+      const fake = Object.create(proto, {
+        method: { value: 'POST' },
+        url: { value: 'http://localhost/peek' },
+        headers: { value: new Headers() },
+        body: { value: new ReadableStream<Uint8Array>() },
+        bodyUsed: { value: false },
+      }) as Request
+      const { res, seen } = await observe(fake)
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ slot: false })
+      expect(seen).toBe(fake)
+    }
+  })
+
+  it("holds the body to the route's limit under denoListenFetch, below the ceiling", async () => {
+    const app = new Miia({ logger: false }).register(M)
+    const res = await denoListenFetch(app.fetch, DEFAULT_BODY_LIMIT)(chunked('/text', 4 * KB))
+    expect(res.status).toBe(413)
+    expect((await res.json()).message).toBe(`Request body exceeded ${KB} byte limit`)
+  })
+
+  describe("under Bun's own server", () => {
+    @Controller('/')
+    class Routes {
+      @Post('/cap')
+      cap(ctx: RequestContext) {
+        return { slot: '_bodyLimit' in ctx.req }
+      }
+
+      @Post('/tight')
+      @BodyLimit(KB)
+      tight(ctx: RequestContext) {
+        return ctx.text()
+      }
+    }
+    @Module({ controllers: [Routes] })
+    class RoutesModule {}
+
+    it('leaves a route whose limit is the cap Bun enforces to Bun, and wraps one below it', async () => {
+      const app = new Miia({ logger: false, shutdownHooks: false, maxBodySize: 4 * KB }).register(RoutesModule)
+      // Before listen() nothing caps the body, so core wraps it
+      expect(await (await app.fetch(chunked('/cap', 10))).json()).toEqual({ slot: true })
+      await app.listen(0, '127.0.0.1')
+      try {
+        expect(await (await app.fetch(chunked('/cap', 10))).json()).toEqual({ slot: false })
+        expect((await app.fetch(chunked('/tight', 2 * KB))).status).toBe(413)
+      } finally {
+        await app.destroy()
+      }
+    })
+
+    it('wraps a @BodyLimit route when maxBodySize is false and Bun gets no cap', async () => {
+      const app = new Miia({ logger: false, shutdownHooks: false, maxBodySize: false }).register(RoutesModule)
+      await app.listen(0, '127.0.0.1')
+      try {
+        expect((await app.fetch(chunked('/tight', 2 * KB))).status).toBe(413)
+      } finally {
+        await app.destroy()
+      }
+    })
   })
 })
 
@@ -700,6 +924,44 @@ describe('applyBodyCeiling', () => {
   it('returns the same Request object for bodyless requests', () => {
     const req = new Request('http://localhost/items', { method: 'GET' })
     expect(applyBodyCeiling(req, 100)).toBe(req)
+  })
+
+  it('gives the request it wraps a `_bodyLimit` slot that lowers the limit', async () => {
+    const raw = new Request('http://localhost/items', {
+      method: 'POST',
+      body: new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(200))
+          controller.close()
+        },
+      }),
+      duplex: 'half',
+    } as RequestInit)
+    const capped = applyBodyCeiling(raw, 1000) as Request & { _bodyLimit: number }
+    expect(capped._bodyLimit).toBe(1000)
+    capped._bodyLimit = 100
+    expect(capped._bodyLimit).toBe(100)
+    expect(capped.text()).rejects.toBeInstanceOf(PayloadTooLargeException)
+  })
+
+  it('returns a request whose body is already read or locked as it is', async () => {
+    const chunked = () =>
+      new Request('http://localhost/items', {
+        method: 'POST',
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(10))
+            controller.close()
+          },
+        }),
+        duplex: 'half',
+      } as RequestInit)
+    const read = chunked()
+    await read.text()
+    expect(applyBodyCeiling(read, 100)).toBe(read)
+    const locked = chunked()
+    locked.body!.getReader()
+    expect(applyBodyCeiling(locked, 100)).toBe(locked)
   })
 
   it('re-wraps chunked requests preserving method, url and headers', async () => {

@@ -346,8 +346,8 @@ describe('@Multipart - body budget', () => {
     const contentType = 'multipart/form-data; boundary=bnd'
     const field = (value: string) => ({ headers: ['content-disposition: form-data; name="title"'], body: value })
 
-    // Chunked bodies carry no Content-Length, so the router's check cannot fire
-    // and only the parser's maxTotalSize can reject the request.
+    // Chunked bodies carry no Content-Length, so the router's check cannot fire. Core counts the body against the
+    // route's limit before the parser sees it, so the parser's maxTotalSize, the same number, is never reached.
     const under = await app.fetch(chunkedRequest(contentType, [buildBody('bnd', [field('small')])], '/upload/budget'))
     expect(under.status).toBe(200)
     expect(await under.json()).toEqual({ seen: ['title=small'] })
@@ -356,7 +356,51 @@ describe('@Multipart - body budget', () => {
       chunkedRequest(contentType, [buildBody('bnd', [field('x'.repeat(2000))])], '/upload/budget'),
     )
     expect(over.status).toBe(413)
-    expect((await over.json()).details).toEqual({ limit: 'bodyLimit' })
+    const json = await over.json()
+    expect(json.message).toBe('Request body exceeded 400 byte limit')
+    expect(json.details).toBeUndefined()
+  })
+
+  it('parses an in-process FormData request, which carries no Content-Length', async () => {
+    @Controller('/upload')
+    class Ctrl {
+      @Post('/parts')
+      @Multipart()
+      async parts(ctx: MultipartContext) {
+        const seen: string[] = []
+        for await (const part of ctx.parts) {
+          if (part.type === 'field') seen.push(`${part.name}=${part.value}`)
+          else seen.push(`${part.name}:${decoder.decode(await part.bytes())}`)
+        }
+        return { seen, counted: '_bodyLimit' in ctx.req }
+      }
+
+      @Post('/form')
+      @Multipart()
+      async form(ctx: MultipartContext) {
+        const { fields, files } = await ctx.form()
+        return { fields, files: Object.keys(files), counted: '_bodyLimit' in ctx.req }
+      }
+    }
+
+    const form = (): FormData => {
+      const data = new FormData()
+      data.append('title', 'hello')
+      data.append('doc', new File(['payload'], 'a.txt', { type: 'text/plain' }))
+      return data
+    }
+    // The headers stay unread here: Bun drops the implicit Content-Type of such a request when it is rebuilt with
+    // another body before they were read
+    const post = (path: string) =>
+      bootstrap(Ctrl).fetch(new Request(`http://localhost${path}`, { method: 'POST', body: form() }))
+
+    const parts = await post('/upload/parts')
+    expect(parts.status).toBe(200)
+    expect(await parts.json()).toEqual({ seen: ['title=hello', 'doc:payload'], counted: true })
+
+    const buffered = await post('/upload/form')
+    expect(buffered.status).toBe(200)
+    expect(await buffered.json()).toEqual({ fields: { title: 'hello' }, files: ['doc'], counted: true })
   })
 })
 
@@ -399,7 +443,8 @@ describe("@Multipart - an adapter's body cap", () => {
       body: new Uint8Array(0),
     })
     Object.defineProperty(req, 'body', { value: body })
-    return req
+    // The adapters' requests carry the slot core narrows, so core leaves their body to them
+    return Object.assign(req, { _bodyLimit: 100 })
   }
 
   for (const path of ['/upload/parts', '/upload/form']) {
