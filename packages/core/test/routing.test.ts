@@ -67,6 +67,63 @@ describe('Router', () => {
     })
   })
 
+  describe('percent-encoding', () => {
+    it('should decode a param', () => {
+      const router = new Router()
+      router.add('GET', '/users/:name/posts/:title', noop)
+
+      const result = router.match('GET', '/users/a%20b/posts/caf%C3%A9')
+      expect(result!.params).toEqual({ name: 'a b', title: 'café' })
+    })
+
+    it('should decode an encoded slash into the param, not into a segment', () => {
+      const router = new Router()
+      router.add('GET', '/files/:name', noop)
+
+      expect(router.match('GET', '/files/a%2Fb')!.params).toEqual({ name: 'a/b' })
+      expect(router.match('GET', '/files/a/b')).toBeNull()
+    })
+
+    it('should decode once', () => {
+      const router = new Router()
+      router.add('GET', '/files/:name', noop)
+
+      expect(router.match('GET', '/files/a%2520b')!.params).toEqual({ name: 'a%20b' })
+    })
+
+    it('should leave a param that does not decode as it is', () => {
+      const router = new Router()
+      router.add('GET', '/files/:name', noop)
+
+      expect(router.match('GET', '/files/100%')!.params).toEqual({ name: '100%' })
+      expect(router.match('GET', '/files/%E0%A4%A')!.params).toEqual({ name: '%E0%A4%A' })
+    })
+
+    it('should leave a plus sign alone', () => {
+      const router = new Router()
+      router.add('GET', '/files/:name', noop)
+
+      expect(router.match('GET', '/files/a+b')!.params).toEqual({ name: 'a+b' })
+    })
+
+    it('should leave the rest a wildcard captures encoded', () => {
+      const router = new Router()
+      router.add('GET', '/files/:bucket/*', noop)
+
+      expect(router.match('GET', '/files/my%20bucket/a%20b/c%2Fd')!.params).toEqual({
+        bucket: 'my bucket',
+        '*': 'a%20b/c%2Fd',
+      })
+    })
+
+    it('should match a static segment by its encoded form only', () => {
+      const router = new Router()
+      router.add('GET', '/a b', noop)
+
+      expect(router.match('GET', '/a%20b')).toBeNull()
+    })
+  })
+
   describe('wildcard', () => {
     it('should match wildcard and capture rest', () => {
       const router = new Router()

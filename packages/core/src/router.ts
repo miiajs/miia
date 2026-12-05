@@ -97,11 +97,21 @@ function toMatch(entry: RouteEntry, params: Record<string, string>): MatchResult
   return { handler: entry.handler, params, bodyLimit: entry.bodyLimit, compiledPipeline: entry.compiledPipeline }
 }
 
+/** A param is one segment, so it is decoded whole; one that does not decode stays as the client sent it. */
+function decodeParam(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
 function routeParams(entry: RouteEntry, segments: string[]): Record<string, string> {
   const params: Record<string, string> = {}
   const names = entry.paramNames
   for (let i = 0; i < names.length; i++) {
-    params[names[i]] = segments[entry.paramIndexes[i]]
+    const value = segments[entry.paramIndexes[i]]
+    params[names[i]] = value.indexOf('%') === -1 ? value : decodeParam(value)
   }
   if (entry.wildcardIndex !== -1) {
     params['*'] = segments.slice(entry.wildcardIndex).join('/')
