@@ -1,6 +1,7 @@
 import type { Constructor, RouteDefinition, Guard, ZodLike, GuardResponseDeclaration, BodyReader } from '@miiajs/core'
 import {
   getMeta,
+  statusText,
   ROUTES,
   STATUSES,
   CLASS_GUARDS,
@@ -342,7 +343,7 @@ export class SpecBuilder {
     if (!explicit.some((r) => r.status >= 200 && r.status < 400)) {
       const hasBody = defaultStatus >= 200 && defaultStatus < 300 && defaultStatus !== 204 && defaultStatus !== 205
       responses[String(defaultStatus)] = {
-        description: statusText(defaultStatus),
+        description: describeStatus(defaultStatus),
         ...(hasBody && { content: { 'application/json': { schema: {} } } }),
       }
     }
@@ -350,7 +351,7 @@ export class SpecBuilder {
     // Explicit responses
     for (const res of explicit) {
       const entry: Record<string, any> = {
-        description: res.description ?? statusText(res.status),
+        description: res.description ?? describeStatus(res.status),
       }
       if (res.schema) {
         entry.content = {
@@ -370,7 +371,7 @@ export class SpecBuilder {
     // Guard-declared rejection codes
     for (const [status, description] of guardStatuses) {
       if (explicitStatuses.has(status)) continue
-      responses[String(status)] = { description: description ?? statusText(status) }
+      responses[String(status)] = { description: description ?? describeStatus(status) }
     }
 
     // Auto-add 422 for validation
@@ -474,24 +475,10 @@ export class SpecBuilder {
   }
 }
 
-function statusText(code: number): string {
-  const texts: Record<number, string> = {
-    200: 'OK',
-    201: 'Created',
-    202: 'Accepted',
-    204: 'No Content',
-    302: 'Found',
-    400: 'Bad Request',
-    401: 'Unauthorized',
-    403: 'Forbidden',
-    404: 'Not Found',
-    409: 'Conflict',
-    413: 'Payload Too Large',
-    422: 'Unprocessable Entity',
-    429: 'Too Many Requests',
-    500: 'Internal Server Error',
-  }
-  return texts[code] ?? 'Response'
+/** The reason phrase core answers with; a code without one is just a response. */
+function describeStatus(code: number): string {
+  const text = statusText(code)
+  return text === 'Error' ? 'Response' : text
 }
 
 // ─── Guards ─────────────────────────────────────────────────────

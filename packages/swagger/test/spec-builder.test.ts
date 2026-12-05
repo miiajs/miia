@@ -568,6 +568,25 @@ describe('SpecBuilder', () => {
     expect(spec.paths['/users/legacy'].get.responses['302']).toEqual({ description: 'Found' })
   })
 
+  it('should describe a status by the reason phrase core answers with', () => {
+    @Controller('/users')
+    class UserController {
+      @ApiResponse(303)
+      @ApiResponse(503)
+      @ApiResponse(299)
+      @Get('/')
+      list(_ctx: RequestContext) {}
+    }
+
+    const builder = new SpecBuilder()
+    const spec = builder.build([{ controller: UserController, prefix: 'users' }], { title: 'Test', version: '1.0.0' })
+    const responses = spec.paths['/users'].get.responses
+
+    expect(responses['303'].description).toBe('See Other')
+    expect(responses['503'].description).toBe('Service Unavailable')
+    expect(responses['299'].description).toBe('Response')
+  })
+
   it('should include explicit @ApiResponse', () => {
     @Controller('/users')
     class UserController {
