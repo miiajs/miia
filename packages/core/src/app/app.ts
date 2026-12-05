@@ -145,6 +145,8 @@ const ERROR_HEADERS = Object.freeze({ 'content-type': 'application/json' })
 const NOT_FOUND_INIT = Object.freeze({ status: 404, headers: ERROR_HEADERS })
 const DONE = Promise.resolve()
 const IS_DENO = 'Deno' in globalThis
+// JSON.stringify can return undefined, so "not serialized" needs a value of its own
+const UNSERIALIZED = Symbol('unserialized')
 
 // ─── Miia Application ───────────────────────────────────────
 
@@ -605,14 +607,17 @@ export class Miia {
     const pipeline = matched.compiledPipeline
     if (pipeline === undefined) return matched.handler(ctx)
     let result: unknown
+    // Serialized first: a value that does not serialize leaves the result and the phase as a handler that threw
     return pipeline(ctx, () => {
       const value = matched.handler(ctx)
       if (value instanceof Promise) {
         return value.then((v) => {
+          serializeResult(ctx, v, method)
           result = v
           ctx.res._phase = 1
         })
       }
+      serializeResult(ctx, value, method)
       result = value
       ctx.res._phase = 1
       return DONE
@@ -638,13 +643,16 @@ export class Miia {
       // Rejected, not thrown: the throw would only be caught by compose() again
       if (matched === null) return Promise.reject(notFound(method, pathname))
       const value = this.runMatched(matched, ctx, method)
-      // Marked here unless a route pipeline did already: a write in it may have moved the phase on
+      // Serialized and marked here unless a route pipeline did already: a write in it may have moved the phase on.
+      // A value that is not a promise came straight from the handler.
       if (value instanceof Promise) {
         return value.then((v) => {
+          if (matched.compiledPipeline === undefined) serializeResult(ctx, v, method)
           result = v
           if (ctx.res._phase === 0) ctx.res._phase = 1
         })
       }
+      serializeResult(ctx, value, method)
       result = value
       if (ctx.res._phase === 0) ctx.res._phase = 1
       return DONE
@@ -662,14 +670,19 @@ export class Miia {
    * middleware already set is kept, under its own Content-Type, for GET and HEAD alike; HEAD never
    * serializes the result, it only gets the Content-Type a GET would, and a stream set on `ctx.res` or the
    * body of a returned Response is cancelled. Under 204, 205 or 304 there is no body at all: the result is
-   * not serialized, and a body set on `ctx.res` is dropped. A returned Response wins over `ctx.res`, whose
-   * stream is cancelled unless it is that Response's body. A body or a redirect a middleware writes to
-   * `ctx.res` after the handler returned wins in turn: the result is dropped whatever it is, a Response with
-   * its body cancelled unless `ctx.res` holds it, and the response is built from `ctx.res`. A returned
-   * `ctx.res` is no result: the response is built from it.
+   * dropped, and a body set on `ctx.res` too. A returned Response wins over `ctx.res`, whose stream is
+   * cancelled unless it is that Response's body. A body or a redirect a middleware writes to `ctx.res` after
+   * the handler returned wins in turn: the result is dropped whatever it is, a Response with its body
+   * cancelled unless `ctx.res` holds it, and the response is built from `ctx.res`. A returned `ctx.res` is no
+   * result: the response is built from it. A result a pipeline serialized as the handler returned it
+   * (`serializeResult()`) goes out as that text; one it did not - no pipeline, or a status without a body that a
+   * middleware changed after it - is serialized here.
    */
   private respond(result: unknown, ctx: Context, method: string): Response {
     const res = ctx.res
+    // Cleared whether it is used or not: ctx does not keep the text once the response is built
+    const serialized = ctx._serialized
+    if (serialized !== UNSERIALIZED) ctx._serialized = UNSERIALIZED
     if (result === res) result = undefined
     if (res._phase === 2) {
       if (result instanceof Response) cancelReplaced(result, res)
@@ -678,7 +691,7 @@ export class Miia {
     if (IS_DENO && res._rawHeaders && !(result instanceof Response)) assertWritableRawHeaders(res)
     let response: Response
     if (result != null && !res._modified && method !== 'HEAD' && !(result instanceof Response)) {
-      response = new Response(JSON.stringify(result), JSON_RESPONSE_INIT)
+      response = new Response(serialized === UNSERIALIZED ? JSON.stringify(result) : serialized, JSON_RESPONSE_INIT)
     } else if (result instanceof Response) {
       if (method === 'HEAD') cancelResponseBody(result)
       const own = bodyOf(res)
@@ -689,7 +702,7 @@ export class Miia {
       response = withoutBody(res)
     } else {
       if (result != null && !hasBody(res)) {
-        if (method !== 'HEAD') sendJson(res, result)
+        if (method !== 'HEAD') sendJson(res, result, serialized)
         else if (!headersOf(res)?.has('content-type')) res.header('Content-Type', 'application/json')
       }
       if (method === 'HEAD') {
@@ -705,6 +718,7 @@ export class Miia {
 
   /** The error response, then the request scope ends - even when building it throws. */
   private fail(error: unknown, ctx: Context): Response {
+    ctx._serialized = UNSERIALIZED
     try {
       return this.handleError(error, ctx)
     } finally {
@@ -834,6 +848,8 @@ class Context implements RequestContext {
   private _container: Container
   /** @internal */
   _scope: Map<AnyToken, unknown> | typeof CLOSED | null = null
+  /** The handler's result as the pipeline serialized it, for respond(). @internal */
+  _serialized: string | typeof UNSERIALIZED = UNSERIALIZED
 
   constructor(req: Request, search: string, env: unknown, trustProxy: string[] | false, container: Container) {
     this.req = req
@@ -1077,10 +1093,22 @@ function stackAtLimitZero(): boolean {
   }
 }
 
+/**
+ * The handler's result serialized where the middleware around it sees a failure, as respond() would serialize it: not
+ * for HEAD, a Response or `ctx.res`, next to a body set on `ctx.res` or under a status without one.
+ */
+function serializeResult(ctx: Context, value: unknown, method: string): void {
+  if (value == null || value === ctx.res || value instanceof Response || method === 'HEAD') return
+  const res = ctx.res
+  if (hasBody(res) || isNullBodyStatus(res.getStatus())) return
+  ctx._serialized = JSON.stringify(value)
+}
+
 /** A returned value goes out as JSON, under the Content-Type the handler set if it set one. */
-function sendJson(res: ResponseBuilder, value: unknown): void {
+function sendJson(res: ResponseBuilder, value: unknown, serialized: string | typeof UNSERIALIZED): void {
   const type = headersOf(res)?.get('content-type') ?? null
-  res.json(value)
+  if (serialized === UNSERIALIZED) res.json(value)
+  else res._jsonText(serialized)
   if (type !== null) res.header('Content-Type', type)
 }
 

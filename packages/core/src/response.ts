@@ -77,6 +77,19 @@ export class ResponseBuilder {
     return this
   }
 
+  /**
+   * `json()` for a value serialized already: the same body, Content-Type and cancel of a replaced stream, the phase
+   * left as it is.
+   * @internal
+   */
+  _jsonText(text: string): this {
+    this._modified = true
+    this.ensureHeaders().set('Content-Type', 'application/json')
+    if (this._body !== null) cancelBody(this._body)
+    this._body = text
+    return this
+  }
+
   text(data: string): this {
     this._modified = true
     if (this._phase === 1) this._phase = 2

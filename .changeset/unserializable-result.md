@@ -1,0 +1,5 @@
+---
+'@miiajs/core': minor
+---
+
+A value the handler returned that does not serialize to JSON - a `bigint`, an object with a cycle, a `toJSON()` that throws - failed only after every middleware had finished, so an error-handling middleware never saw it and the client got the built-in `500`. When middleware, a guard or a route schema wraps the handler, the value is now serialized as the handler returns it: `next()` rejects with the error, and a middleware that catches it can answer with `ctx.res.status(...).json(...)`, a redirect or an `HttpException`. The code a middleware runs after `await next()` therefore sees the value already serialized - a change to the returned object there no longer reaches the body - and a body, a redirect or a `204` written there no longer hides a value that does not serialize: the code does not run, and the request ends in the `500` unless a middleware catches the error. Without anything around the handler the value is serialized when the response is built, as before.
