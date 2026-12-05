@@ -180,6 +180,8 @@ export class Miia {
   private closeServer?: () => void | Promise<void>
   /** The `maxRequestBodySize` listen() gave Bun.serve, undefined when it gave none: a route limit as large is Bun's. */
   private bunBodyCeiling?: number
+  /** The server of listen() on Bun, which hands it to fetch with every request it serves. */
+  private bunServer?: unknown
   private logger: Logger
   /** The global logger this app put in place of `previous`, handed back by destroy(). */
   private installedLogger?: { installed: LoggerService; previous: LoggerService }
@@ -412,6 +414,7 @@ export class Miia {
           ...(ceiling !== false ? { maxRequestBodySize: ceiling } : {}),
         })
         this.bunBodyCeiling = ceiling === false ? undefined : ceiling
+        this.bunServer = server
         this.closeServer = () => server.stop()
       } else if ('Deno' in globalThis) {
         const server = globalThis.Deno.serve(
@@ -771,7 +774,8 @@ export class Miia {
    * `Request` has no slot: its body is wrapped in a counter, and `ctx.req`
    * becomes the wrapper. Left as they are: a body read or locked before
    * routing, which only the ceiling holds, an object that is not a `Request`,
-   * and on Bun a route whose limit is the cap Bun.serve already enforces.
+   * and a request Bun's server handed over on a route whose limit is the cap
+   * Bun.serve already enforces.
    */
   private checkBodyLimit(ctx: Context, limit: number): PayloadTooLargeException | null {
     const req = ctx.req
@@ -791,7 +795,10 @@ export class Miia {
           const owned = req as Request & { _bodyLimit: number | null }
           owned._bodyLimit = Math.min(owned._bodyLimit ?? Number.POSITIVE_INFINITY, limit)
         }
-      } else if (limit < (this.bunBodyCeiling ?? Number.POSITIVE_INFINITY) && hasUncountedBody(req)) {
+      } else if (
+        (limit < (this.bunBodyCeiling ?? Number.POSITIVE_INFINITY) || ctx._env !== this.bunServer) &&
+        hasUncountedBody(req)
+      ) {
         ctx._limitBody(limit)
       }
     }
@@ -841,7 +848,8 @@ class Context implements RequestContext {
   private _rawQuery: URLSearchParams | null = null
   private _jsonPromise: Promise<unknown> | null = null
   private _textPromise: Promise<string> | null = null
-  private _env: unknown
+  /** @internal */
+  _env: unknown
   private _trustProxy: string[] | false
   private _connInfo: ConnInfo | null = null
   private _cookieJar: CookieJar | null = null

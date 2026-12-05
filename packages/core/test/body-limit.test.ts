@@ -834,6 +834,11 @@ describe("body limit - a chunked body on a runtime's own Request", () => {
       tight(ctx: RequestContext) {
         return ctx.text()
       }
+
+      @Post('/read')
+      read(ctx: RequestContext) {
+        return ctx.text()
+      }
     }
     @Module({ controllers: [Routes] })
     class RoutesModule {}
@@ -842,10 +847,31 @@ describe("body limit - a chunked body on a runtime's own Request", () => {
       const app = new Miia({ logger: false, shutdownHooks: false, maxBodySize: 4 * KB }).register(RoutesModule)
       // Before listen() nothing caps the body, so core wraps it
       expect(await (await app.fetch(chunked('/cap', 10))).json()).toEqual({ slot: true })
-      await app.listen(0, '127.0.0.1')
+      const port = 20000 + Math.floor(Math.random() * 20000)
+      await app.listen(port, '127.0.0.1')
       try {
-        expect(await (await app.fetch(chunked('/cap', 10))).json()).toEqual({ slot: false })
-        expect((await app.fetch(chunked('/tight', 2 * KB))).status).toBe(413)
+        // `Connection: close`: after a body left half read Bun now and then holds a kept connection, and stop() with it
+        const served = (path: string, size: number) =>
+          fetch(`http://127.0.0.1:${port}${path}`, {
+            method: 'POST',
+            headers: { connection: 'close' },
+            body: chunked(path, size).body,
+            duplex: 'half',
+          } as RequestInit)
+        expect(await (await served('/cap', 10)).json()).toEqual({ slot: false })
+        expect((await served('/tight', 2 * KB)).status).toBe(413)
+      } finally {
+        await app.destroy()
+      }
+    })
+
+    it("counts a request that reaches app.fetch past Bun's server, which Bun's cap does not hold", async () => {
+      const app = new Miia({ logger: false, shutdownHooks: false, maxBodySize: 4 * KB }).register(RoutesModule)
+      await app.listen(20000 + Math.floor(Math.random() * 20000), '127.0.0.1')
+      try {
+        expect(await (await app.fetch(chunked('/cap', 10))).json()).toEqual({ slot: true })
+        const res = await app.fetch(chunked('/read', 8 * KB))
+        expect(res.status).toBe(413)
       } finally {
         await app.destroy()
       }
