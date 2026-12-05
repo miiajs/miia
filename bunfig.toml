@@ -1,3 +1,8 @@
 [test]
-# Template tests run inside generated projects, not in the repo
-pathIgnorePatterns = ["packages/cli/templates/**"]
+# Template tests run inside generated projects, not in the repo; uws-server's tests and node-server's
+# *.node.test.ts run on Node (test:uws, test:node-server)
+pathIgnorePatterns = [
+  "packages/cli/templates/**",
+  "packages/uws-server/**",
+  "packages/node-server/test/*.node.test.ts",
+]
