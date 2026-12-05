@@ -646,7 +646,8 @@ export const serve = async ({
     // declared length, and an oversized one was refused above. `!(contentLength >= 0)`, not `< 0`: a malformed header
     // yields NaN, for which both the early 413 and `< 0` are false.
     const unframed = hasBody && !(contentLength >= 0)
-    const bodyLimit = unframed && maxBodySize !== false ? maxBodySize : null
+    let bodyLimit = unframed && maxBodySize !== false ? maxBodySize : null
+    let received = 0
 
     let body: ReadableStream<Uint8Array> | undefined
     let bodyController: ReadableStreamDefaultController<Uint8Array> | undefined
@@ -661,8 +662,9 @@ export const serve = async ({
     let writing = false
     // The reader of a streamed response body - a client gone while it waits for the source cancels the source
     let reading: ReadableStreamDefaultReader<unknown> | null = null
-    // Assigned below, before uWS can deliver a chunk; holds the `_bodyLimit` the chunks are counted against
     let request: Request
+    // Set for a body core may narrow the limit of: the `_bodyLimit` write of the request
+    let narrowBodyLimit: ((limit: number | null) => void) | null = null
 
     if (shouldBuffer) {
       // ── Buffer path: small body accumulated natively in C++ ──
@@ -683,7 +685,26 @@ export const serve = async ({
       bodyPromise.catch(() => {}) // prevent unhandled rejection if handler never reads body
     } else if (hasBody) {
       // ── Stream path: large body, no Content-Length, or native mode ──
-      let received = 0
+      const overLimit = (limit: number) => {
+        // Set BEFORE controller.error: the onAborted handlers guard on
+        // !bodyClosed, so this prevents a double-error on the controller.
+        bodyClosed = true
+        const err = new Error(`Request body exceeded ${limit} byte limit`)
+        err.name = 'PayloadTooLargeError' // mapped to 413 by @miiajs/core
+        try {
+          bodyController!.error(err)
+        } catch {
+          /* already closed */
+        }
+      }
+      if (unframed) {
+        // Checked against what has arrived: a body that came whole before routing sits in the stream's queue, past
+        // the count in onData
+        narrowBodyLimit = (limit) => {
+          bodyLimit = limit
+          if (limit !== null && received > limit) overLimit(limit)
+        }
+      }
       body = new ReadableStream<Uint8Array>(
         {
           start(controller) {
@@ -693,18 +714,8 @@ export const serve = async ({
               if (bodyClosed) return
               // Counted whatever the limit: what arrived before core narrowed it counts too
               received += chunk.byteLength
-              const limit = unframed ? (request as Request & { _bodyLimit: number | null })._bodyLimit : null
-              if (limit !== null && received > limit) {
-                // Set BEFORE controller.error: the onAborted handlers guard on
-                // !bodyClosed, so this prevents a double-error on the controller.
-                bodyClosed = true
-                const err = new Error(`Request body exceeded ${limit} byte limit`)
-                err.name = 'PayloadTooLargeError' // mapped to 413 by @miiajs/core
-                try {
-                  controller.error(err)
-                } catch {
-                  /* already closed */
-                }
+              if (bodyLimit !== null && received > bodyLimit) {
+                overLimit(bodyLimit)
                 return
               }
               if (chunk.byteLength > 0) {
@@ -765,7 +776,6 @@ export const serve = async ({
         return
       }
       ;(request as any)._conn = connInfo(address, remotePort)
-      if (unframed) (request as any)._bodyLimit = bodyLimit
       res.onAborted(() => {
         aborted = true
         wake?.()
@@ -820,6 +830,9 @@ export const serve = async ({
           }
         }
       })
+    }
+    if (narrowBodyLimit !== null) {
+      Object.defineProperty(request, '_bodyLimit', { get: () => bodyLimit, set: narrowBodyLimit })
     }
 
     // ── 4. Response helpers (close over res, aborted) ────────

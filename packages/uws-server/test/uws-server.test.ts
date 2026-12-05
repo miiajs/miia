@@ -1263,6 +1263,54 @@ describe('uws-server', () => {
             await app.destroy()
           }
         })
+
+        it('should hold the route limit for a body that arrived whole before routing', { timeout: 5000 }, async () => {
+          let release = () => {}
+          const routed = new Promise<void>((resolve) => {
+            release = resolve
+          })
+          const { app, port } = await listen(1_048_576, () => routed)
+          const { socket, readResponse } = await connectRaw(port)
+          try {
+            socket.write(
+              'POST /small HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n' +
+                `7d0\r\n${'a'.repeat(2000)}\r\n0\r\n\r\n`,
+            )
+            await sleep(50)
+            release()
+            const res = await readResponse()
+            assert.equal(res.status, 413)
+            assert.equal(JSON.parse(res.body).message, 'Request body exceeded 1000 byte limit')
+          } finally {
+            socket.destroy()
+            await app.destroy()
+          }
+        })
+
+        it('should deliver a body under the route limit that arrived whole before routing', {
+          timeout: 5000,
+        }, async () => {
+          let release = () => {}
+          const routed = new Promise<void>((resolve) => {
+            release = resolve
+          })
+          const { app, port } = await listen(1_048_576, () => routed)
+          const { socket, readResponse } = await connectRaw(port)
+          try {
+            socket.write(
+              'POST /small HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n' +
+                `320\r\n${'a'.repeat(800)}\r\n0\r\n\r\n`,
+            )
+            await sleep(50)
+            release()
+            const res = await readResponse()
+            assert.equal(res.status, 200)
+            assert.deepEqual(JSON.parse(res.body), { len: 800 })
+          } finally {
+            socket.destroy()
+            await app.destroy()
+          }
+        })
       })
     }
   })
