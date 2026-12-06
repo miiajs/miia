@@ -1,6 +1,6 @@
 # Releasing MiiaJS
 
-All `@miiajs/*` packages and `create-miia` use fixed versioning via [Changesets](https://github.com/changesets/changesets): every published package always ships at the same version.
+All `@miiajs/*` packages and `create-miia` use fixed versioning via [Changesets](https://github.com/changesets/changesets): every published package always ships at the same version - except the experimental `@miiajs/uws-server`, which sits outside the `fixed` group and has its own version.
 
 ## Prerequisites
 
@@ -32,7 +32,7 @@ Shows which packages would bump, to which versions, and from which changesets.
 bun run changeset:version
 ```
 
-Bumps `version` in every `@miiajs/*` `package.json` and in `create-miia`, writes `CHANGELOG.md` in each package, deletes spent `.changeset/*.md` files, regenerates `bun.lock`.
+Bumps `version` in every `@miiajs/*` `package.json` and in `create-miia` (in `@miiajs/uws-server` only when a changeset names it), writes `CHANGELOG.md` in each package, deletes spent `.changeset/*.md` files, regenerates `bun.lock`.
 
 Review the diff:
 
@@ -42,7 +42,7 @@ git diff
 
 Bump `version` in `apps/website/package.json` too (a patch is enough) and run `bun install`: the site shows the version of `@miiajs/core`, and its image is built and deployed only for a new version of the site (`apps/website/CLAUDE.md`, Docker image). The release commit carries it, and the push in step 7 deploys the site.
 
-Expected: every `@miiajs/*` package and `create-miia` bumped to the same new version, CHANGELOGs written, `.changeset/` cleaned, `apps/website/package.json` bumped by hand, root `package.json` and `examples/*/package.json` untouched.
+Expected: every `@miiajs/*` package and `create-miia` bumped to the same new version (`@miiajs/uws-server` to its own next version, or not at all), CHANGELOGs written, `.changeset/` cleaned, `apps/website/package.json` bumped by hand, root `package.json` and `examples/*/package.json` untouched.
 
 ### 3. Check generated projects
 
@@ -73,7 +73,7 @@ git commit -m "chore: release"
 bun run release
 ```
 
-`changeset publish` validates `npm login` has access to the `@miiajs` scope and publishes each package with `publishConfig.access: public`. The `--no-git-tag` flag suppresses the per-package tags changesets would otherwise create - we use a single parent tag `v{version}` (Step 7) for the whole release since all packages share a version via the `fixed` group.
+`changeset publish` validates `npm login` has access to the `@miiajs` scope and publishes each package with `publishConfig.access: public`. The `--no-git-tag` flag suppresses the per-package tags changesets would otherwise create - we use a single parent tag `v{version}` (Step 7) for the packages that share a version via the `fixed` group, plus `uws-server@{version}` when `@miiajs/uws-server` is released.
 
 `create-miia` goes out through the same `changeset publish`. Its name was reserved on npm as `0.0.1` (no `bin`); the first release from the repo publishes over that reservation at the group version.
 
@@ -89,7 +89,13 @@ git tag -a "v${VERSION}" -m "Release v${VERSION}"
 git push --follow-tags
 ```
 
-The parent tag `v{version}` is the only tag we create per release - it covers every `@miiajs/*` package and `create-miia` via the `fixed` group, and is used by GitHub Releases and human-friendly history navigation.
+The parent tag `v{version}` covers every `@miiajs/*` package and `create-miia` in the `fixed` group, and is used by GitHub Releases and human-friendly history navigation. It does not cover `@miiajs/uws-server`: a release in which it changed gets one more tag, `uws-server@{version}` with the version of uws-server. When uws-server is the only package released, that tag is the only one and there is no `v{version}` tag:
+
+```sh
+UWS_VERSION=$(node -p "require('./packages/uws-server/package.json').version")
+git tag -a "uws-server@${UWS_VERSION}" -m "Release @miiajs/uws-server ${UWS_VERSION}"
+git push --follow-tags
+```
 
 ### 8. GitHub Release
 
@@ -101,6 +107,6 @@ Open the parent tag on GitHub and create a release:
 ## Recovering from mistakes
 
 - **After `changeset:version` but before commit.** Revert with `git restore . && git checkout HEAD -- .changeset/` to get the changeset files back.
-- **After commit but before `git push`.** `git reset --hard HEAD~1` drops the release commit. Drop the parent tag too with `git tag -d v{version}` if you created it.
+- **After commit but before `git push`.** `git reset --hard HEAD~1` drops the release commit. Drop the parent tag too with `git tag -d v{version}` (and `git tag -d uws-server@{version}`) if you created it.
 - **After `changeset publish` but before `git push`.** Packages are in npm already, but the repo state is out of sync. Finish the push - do not roll back, because `npm unpublish` is severely restricted.
 - **After `git push`.** Live. npm allows `npm unpublish` within 72 hours only for packages with no dependents - practically unusable for a framework. Ship a patch release with the fix instead.

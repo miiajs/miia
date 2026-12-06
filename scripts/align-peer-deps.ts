@@ -4,8 +4,9 @@ import { join } from 'node:path'
 // Align internal `@miiajs/*` peerDependency ranges to the freshly released
 // version. Run AFTER `changeset version` and before `bun install`.
 //
-// Why this exists: every @miiajs package is one `fixed` changesets group
-// (lockstep until 1.0). To stop a `minor` core bump from force-major-bumping
+// Why this exists: every @miiajs package but uws-server is one `fixed`
+// changesets group (lockstep until 1.0; uws-server is versioned on its own and
+// has no @miiajs peers). To stop a `minor` core bump from force-major-bumping
 // every peer dependent, the changeset config sets
 // `onlyUpdatePeerDependentsWhenOutOfRange: true` with a wide peer range
 // (`>=x.y.0 <1.0.0`). The side effect: changesets then never touches the peer

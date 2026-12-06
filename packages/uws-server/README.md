@@ -1,5 +1,7 @@
 # @miiajs/uws-server
 
+> ⚠️ **Experimental** - the package has its own version, outside the one the other `@miiajs/*` packages share, and may change in a patch release. New core features reach it on a best-effort basis, and defects of uWebSockets.js itself are documented, not worked around. See the [docs](https://miiajs.com/docs/packages/uws-server).
+
 uWebSockets.js HTTP server adapter for MiiaJS.
 
 ## Installation

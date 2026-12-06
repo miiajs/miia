@@ -5,7 +5,7 @@
     { "repo": "miiajs/miia" }
   ],
   "commit": false,
-  "fixed": [["@miiajs/*", "create-miia"]],
+  "fixed": [["@miiajs/*", "!@miiajs/uws-server", "create-miia"]],
   "linked": [],
   "access": "public",
   "baseBranch": "main",

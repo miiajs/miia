@@ -7,7 +7,7 @@ Lightweight, decorator-driven HTTP framework for TypeScript. Inspired by Angular
 - **Web Standards first** - Request/Response API, no Express/Fastify lock-in
 - **TC39 native decorators** - no reflect-metadata, no experimental flags
 - **ESM-only** - ES2025 target, `nodenext` module resolution, `verbatimModuleSyntax`
-- **Runtime-agnostic** - Bun, Deno natively; Node.js/uWebSockets via server packages
+- **Runtime-agnostic** - Bun, Deno natively; Node.js via node-server (uWebSockets via the experimental uws-server)
 - **Runtime defects: work around only when it pays** - a defect of Deno, Bun, uWS or Node is worked around only when it would otherwise crash the process, leak memory or hang, or when the workaround is cheap (a few lines, nothing on the hot path); the rest is documented and reported upstream. Defects of our own adapters are fixed
 - **Minimal abstractions** - Koa-style middleware replaces interceptors/pipes/filters. One concept, full power
 - **Module boundaries over one container** - per-app container; `imports` / `exports` / `global` checked at startup, nothing global by default
@@ -21,7 +21,7 @@ packages/
   config/        - ConfigModule, ConfigService, validated env via Zod
   serve-static/  - Static file serving (Range, ETag, charset, SPA fallback, dotfile guard)
   node-server/   - Node.js HTTP server (optimized + native modes)
-  uws-server/    - uWebSockets.js HTTP server (optimized + native modes)
+  uws-server/    - uWebSockets.js HTTP server (optimized + native modes); experimental, versioned on its own outside the changesets fixed group
   auth/          - AuthProvider interface, AuthGuard, token extractors
   jwt/           - JwtModule + JwtService (sign/verify via jose)
   rate-limit/    - Fixed-window rate limiting: rateLimit middleware, RateLimitGuard, @RateLimit/@SkipRateLimit, pluggable stores
@@ -374,7 +374,7 @@ Tests use `bun test` with explicit imports: `import { describe, it, expect } fro
 
 ### CLI: @miiajs/cli
 
-Commands: `miia new`, `miia add`, `miia generate` (alias `miia g`), `miia dev`, `miia build`, `miia start`, `miia check`. `create-miia` (`packages/create-miia`) is a one-line bin over `run(['new', ...argv])` exported by the CLI (`--version` alone passes through); it sits in the changesets `fixed` group with `@miiajs/*` and depends on `typescript`, because Yarn does not install the CLI's peer.
+Commands: `miia new`, `miia add`, `miia generate` (alias `miia g`), `miia dev`, `miia build`, `miia start`, `miia check`. `create-miia` (`packages/create-miia`) is a one-line bin over `run(['new', ...argv])` exported by the CLI (`--version` alone passes through); it sits in the changesets `fixed` group with `@miiajs/*` (all but `@miiajs/uws-server`, which is experimental and has its own version and `uws-server@{version}` tag) and depends on `typescript`, because Yarn does not install the CLI's peer.
 
 **Errors:** library code throws `CliError(message, exitCode)`; only `action()` at the command boundary prints it and sets `process.exitCode`. The logger is a consola instance with a fixed level (the default one drops `log`, errors included, under `NODE_ENV=test`).
 

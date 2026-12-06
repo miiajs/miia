@@ -32,7 +32,7 @@ const codeRuntime = `const app = new Miia().register(AppModule)
 // Bun / Deno - auto-detected
 await app.listen(3000)
 
-// Node.js / uWebSockets.js
+// Node.js
 await app.listen(3000, serve)
 
 // Cloudflare Workers and other fetch platforms

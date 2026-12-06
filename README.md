@@ -8,7 +8,7 @@ Inspired by Angular/NestJS architectural ideas - decorator-driven DI, controller
 
 ## Features
 
-- **Runtime-agnostic** - Bun, Deno natively; Node.js and uWebSockets.js via server packages
+- **Runtime-agnostic** - Bun, Deno natively; Node.js via a server package
 - **TC39 decorators** - no reflect-metadata, no experimental flags
 - **Koa-style middleware** - onion model, replaces interceptors/pipes/filters
 - **Per-app DI container** - context-based `inject()`, no global singletons
@@ -87,7 +87,6 @@ await app.listen(3000)
 | `@miiajs/config` | ConfigModule, ConfigService, validated env |
 | `@miiajs/serve-static` | Static file serving with Range, ETag, charset, SPA fallback |
 | `@miiajs/node-server` | Node.js HTTP server |
-| `@miiajs/uws-server` | uWebSockets.js HTTP server |
 | `@miiajs/auth` | Auth primitives - `AuthProvider`, `AuthGuard`, token extractors |
 | `@miiajs/jwt` | Injectable JWT sign/verify service (jose wrapper) |
 | `@miiajs/rate-limit` | Fixed-window rate limiting: middleware, guard, decorators, pluggable stores |
@@ -106,7 +105,6 @@ await app.listen(3000)
 
 - Node.js >= 22.12.0, Bun >= 1.4.0, or Deno >= 2.0.0
   - On Deno, `@miiajs/serve-static` needs 2.5.0+, and projects run with `@miiajs/cli` need 2.4.0+
-  - `@miiajs/uws-server` runs on Node.js 22, 24 and 26 only
 - TypeScript >= 6.0
 
 ## Documentation

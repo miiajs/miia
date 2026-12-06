@@ -10,8 +10,8 @@ const activeEnv = computed(() => environments.find(e => e.key === env.value)!)
 const activeData = computed(() => datasets[env.value]!)
 
 const frameworks = [
-  { name: 'MiiaJS', version: '0.6.0', type: 'Decorator-driven, DI, guards, middleware', runtimes: 'Bun, Deno, Node (+ uWS adapter)' },
-  { name: 'Hono', version: '4.13.3', type: 'Lightweight multi-runtime router', runtimes: 'Bun, Deno, Node (+ uWS adapter)' },
+  { name: 'MiiaJS', version: '0.6.0', type: 'Decorator-driven, DI, guards, middleware', runtimes: 'Bun, Deno, Node' },
+  { name: 'Hono', version: '4.13.3', type: 'Lightweight multi-runtime router', runtimes: 'Bun, Deno, Node' },
   { name: 'Elysia', version: '1.4.29', type: 'Bun-native framework', runtimes: 'Bun' },
   { name: 'Fastify', version: '5.12.1', type: 'Plugin-based Node.js framework', runtimes: 'Bun, Node' },
   { name: 'NestJS + Fastify', version: '11.2.1', type: 'Enterprise decorator framework', runtimes: 'Bun, Node' }
@@ -106,7 +106,7 @@ const internals = [
     ]
   },
   {
-    title: 'Node.js and uWebSockets adapters',
+    title: 'Node.js adapter',
     items: [
       { term: 'Lazy Request and Headers proxy', detail: 'no allocation until accessed' },
       { term: 'Body buffering', detail: 'small payloads skip the ReadableStream overhead' },

@@ -27,7 +27,6 @@ Benchmarks against Hono, Elysia, Fastify and NestJS on Bun, Node.js and Deno: [m
 | `@miiajs/cli` | Dev server, build, start, type checking, project scaffolding |
 | `@miiajs/testing` | `TestApp` harness for unit and integration tests |
 | `@miiajs/node-server` | Node.js HTTP server adapter |
-| `@miiajs/uws-server` | uWebSockets.js HTTP server adapter |
 | `@miiajs/auth` | Auth primitives - `AuthProvider`, `AuthGuard`, token extractors |
 | `@miiajs/jwt` | Injectable JWT sign/verify service (jose wrapper) |
 | `@miiajs/rate-limit` | Fixed-window rate limiting - guard, decorators, perimeter middleware |
