@@ -908,8 +908,9 @@ describe('a Host header that makes no valid URL', () => {
 })
 
 describe('a Host header with more than a host in it', () => {
-  // uWS answers a Host with userinfo (`u@x`) with a 400 itself
-  const hosts = ['x/admin', 'x\\admin', 'x?q=/admin', 'x#f']
+  // uWS answers these with a 400 itself, like a Host with userinfo (`u@x`)
+  const refused = ['x/admin', 'x?q=/admin', 'x#f']
+  const hosts = ['x\\admin']
 
   for (const mode of MODES) {
     it(`routes by the request target, not the Host, in ${mode} mode`, { timeout: 5000 }, async () => {
@@ -920,6 +921,16 @@ describe('a Host header with more than a host in it', () => {
       apps.add(app)
       const { port } = await start({ mode, fetch: app.fetch })
 
+      for (const host of refused) {
+        const conn = await connect(port)
+        try {
+          conn.socket.write(`GET /public HTTP/1.1\r\nHost: ${host}\r\n\r\n`)
+          const res = await within(conn.next(), 2000, `no answer under Host ${host}`)
+          assert.equal(res?.status, 400, `Host ${host}`)
+        } finally {
+          conn.socket.destroy()
+        }
+      }
       for (const host of hosts) {
         const conn = await connect(port)
         try {
