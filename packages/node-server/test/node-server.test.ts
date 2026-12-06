@@ -852,18 +852,24 @@ describe('node-server', () => {
   // ── connection reuse ──────────────────────────────────────
 
   describe('connection reuse', () => {
-    it('closes the connection when the handler left the request body unread', async () => {
+    it('keeps the connection when the handler left the request body unread', async () => {
       const port = nextPort++
-      server = await serve({ port, fetch: () => new Response('ok') })
+      server = await serve({ port, fetch: (req) => new Response(req.method === 'GET' ? 'next' : 'ok') })
 
-      const res = await request(`http://localhost:${port}/upload`, {
-        method: 'POST',
-        body: 'x'.repeat(200_000),
-      })
-      expect(res.status).toBe(200)
-      // RFC 9112 section 9.6 - unread bytes are still on the socket, so the
-      // connection cannot carry the next request.
-      expect(res.headers.connection).toBe('close')
+      const socket = net.connect(port, '127.0.0.1')
+      await once(socket, 'connect')
+      let received = ''
+      socket.on('data', (chunk: Buffer) => (received += chunk.toString('latin1')))
+      try {
+        socket.write(`POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 200000\r\n\r\n${'x'.repeat(100_000)}`)
+        while (!received.includes('ok')) await new Promise((resolve) => setTimeout(resolve, 5))
+        expect(received.toLowerCase()).toContain('connection: keep-alive')
+        // The rest of the body is read and dropped after the response, so the connection carries the next request
+        socket.write(`${'x'.repeat(100_000)}GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n`)
+        while (!received.includes('next')) await new Promise((resolve) => setTimeout(resolve, 5))
+      } finally {
+        socket.destroy()
+      }
     })
 
     it('keeps the connection when the handler consumed the body', async () => {

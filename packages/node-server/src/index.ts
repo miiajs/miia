@@ -42,10 +42,9 @@
  * - **AbortController** - created lazily on `req.signal` access. Close
  *   listener is registered at that point to abort on client disconnect.
  * - **Body drain** - for a request with a body, the close listener is
- *   registered eagerly to drain an unconsumed body (500ms timeout, 64MB
- *   limit); a response written while the body is still unread gets
- *   `Connection: close`, unless the handler cancelled the body: that one keeps
- *   the connection and is drained after the response.
+ *   registered eagerly to drain what is left of the body once the response is
+ *   done (500ms timeout, 64MB limit), so a response written before the body is
+ *   read keeps the connection. Native mode does the same.
  * - **GET/HEAD** - no close listener overhead (lazy via `_ensureCloseListener`).
  *
  * ## Global Override
@@ -245,13 +244,8 @@ const requestProto: Record<string | symbol, any> = {
           // (json/text/arrayBuffer/blob/formData/body) goes through here.
           let stream = incomingBody(this._incoming) as any
           if (this._bodyLimit !== null) {
-            const incoming = this._incoming
             const limit: number = this._bodyLimit
-            stream = limitStream(
-              stream,
-              () => limit,
-              () => drainIncoming(incoming),
-            )
+            stream = limitStream(stream, () => limit)
           }
           init.body = stream
           ;(init as any).duplex = 'half'
@@ -837,23 +831,6 @@ function sendError(nodeRes: ServerResponse, error: unknown, logger: LoggerLike, 
 }
 
 /**
- * RFC 9112 section 9.6: a response written while the request body is still
- * unread leaves those bytes on the socket, so the connection cannot carry
- * another request. Node keeps advertising keep-alive and tears the socket down
- * anyway, which strands whatever a pooled client sends next.
- *
- * `hasBody` is needed as well as the flags: on a GET with nothing to read
- * `readableEnded` and `complete` are both false too.
- */
-function closeIfBodyUnread(incoming: IncomingMessage, nodeRes: ServerResponse, hasBody: boolean): void {
-  if (!hasBody || incoming.readableEnded || incoming.destroyed) return
-  if (nodeRes.headersSent || nodeRes.closed || nodeRes.writableEnded) return
-  // Drained after the response instead, as for send413: a close now would reset the connection under the response
-  if (cancelledBodies.has(incoming)) return
-  nodeRes.setHeader('Connection', 'close')
-}
-
-/**
  * The 413 for a declared Content-Length over the cap, before any of the body is read. It keeps the connection: with
  * `Connection: close` Node destroys the socket once the response is written, and a destroy with the upload still
  * unread resets the connection - a client still uploading could lose the 413 to the reset (up to a third of fetch
@@ -875,8 +852,11 @@ function payloadTooLargeError(limit: number): Error {
   return err
 }
 
-/** Bodies a handler cancelled before they ended - see incomingBody(). Only looked at for a body still unread. */
-const cancelledBodies = new WeakSet<IncomingMessage>()
+/**
+ * Lets drainIncoming take a body over from its stream (incomingBody): the stream's listener comes off, so it no longer
+ * pauses the request, and a reader still on it is errored rather than left waiting or handed an early end.
+ */
+const releaseBody = new WeakMap<IncomingMessage, () => void>()
 
 /** What Readable.toWeb errors its stream with when the request closes before its end, as `incoming.destroy()` does. */
 function abortError(cause: Error): Error {
@@ -895,7 +875,7 @@ function abortError(cause: Error): Error {
  * Here a cancel only stops reading: the response goes out as usual, the request stays paused until then, and
  * drainIncoming takes the rest after it.
  */
-function incomingBody(incoming: IncomingMessage, onCancel?: () => void): ReadableStream<Uint8Array> {
+function incomingBody(incoming: IncomingMessage): ReadableStream<Uint8Array> {
   if (incoming.destroyed || !incoming.readable) {
     const closed = new ReadableStream<Uint8Array>()
     closed.cancel()
@@ -916,6 +896,11 @@ function incomingBody(incoming: IncomingMessage, onCancel?: () => void): Readabl
     else controller.close()
   })
   incoming.on('data', onData)
+  releaseBody.set(incoming, () => {
+    stopWatching()
+    incoming.off('data', onData)
+    controller.error(abortError(new Error('Request body dropped after the response')))
+  })
 
   return new ReadableStream<Uint8Array>(
     {
@@ -929,8 +914,6 @@ function incomingBody(incoming: IncomingMessage, onCancel?: () => void): Readabl
         stopWatching()
         incoming.off('data', onData)
         incoming.pause()
-        cancelledBodies.add(incoming)
-        onCancel?.()
       },
     },
     new ByteLengthQueuingStrategy({ highWaterMark: incoming.readableHighWaterMark }),
@@ -940,17 +923,12 @@ function incomingBody(incoming: IncomingMessage, onCancel?: () => void): Readabl
 /**
  * Caps a body stream at `limit()` bytes, null for no cap - read on every
  * chunk, so a limit lowered while the body arrives counts what came before.
- * On exceed, errors only the consumer-facing side (req.text()/json() reject
- * with PayloadTooLargeError) WITHOUT cancelling the source: a body over the
- * cap gets its 413 with `Connection: close` (closeIfBodyUnread), which a
- * cancel would turn off. `onExceed` (drainIncoming) disposes of the
- * connection instead - after the response is written.
+ * On exceed the consumer's side errors (req.text()/json() reject with
+ * PayloadTooLargeError) and the source is cancelled, which stops reading the
+ * request: the rest of the body is drained after the response, as any body
+ * left unread is.
  */
-function limitStream(
-  source: ReadableStream<Uint8Array>,
-  limitOf: () => number | null,
-  onExceed: () => void,
-): ReadableStream<Uint8Array> {
+function limitStream(source: ReadableStream<Uint8Array>, limitOf: () => number | null): ReadableStream<Uint8Array> {
   let total = 0
   const reader = source.getReader()
   return new ReadableStream<Uint8Array>({
@@ -964,8 +942,7 @@ function limitStream(
       const limit = limitOf()
       if (limit !== null && total > limit) {
         controller.error(payloadTooLargeError(limit))
-        reader.releaseLock()
-        onExceed()
+        reader.cancel().catch(() => {})
         return
       }
       controller.enqueue(value)
@@ -978,7 +955,10 @@ function limitStream(
 
 // ─── Incoming Drain ──────────────────────────────────────────
 //
-// Drain unconsumed request body to allow connection reuse (keep-alive).
+// Drain unconsumed request body to allow connection reuse (keep-alive), once
+// the response is written and nothing else reads the body. Closing the
+// connection instead would reset it under a client still uploading, and the
+// reset can take the response with it (see send413).
 // Timeout prevents hanging on slow/stalled clients. Limit prevents OOM.
 
 const DRAIN_TIMEOUT = 500
@@ -986,6 +966,7 @@ const MAX_DRAIN_BYTES = 64 * 1024 * 1024
 
 function drainIncoming(incoming: IncomingMessage): void {
   if (incoming.readableEnded || incoming.destroyed) return
+  releaseBody.get(incoming)?.()
 
   let drained = 0
   const timer = setTimeout(() => {
@@ -999,7 +980,7 @@ function drainIncoming(incoming: IncomingMessage): void {
   const cleanup = () => {
     clearTimeout(timer)
     incoming.removeListener('data', onData)
-    incoming.removeListener('end', cleanup)
+    incoming.removeListener('end', onEnd)
     incoming.removeListener('error', cleanup)
   }
   const onData = (chunk: Buffer) => {
@@ -1009,11 +990,33 @@ function drainIncoming(incoming: IncomingMessage): void {
       incoming.destroy()
     }
   }
+  const onEnd = () => {
+    cleanup()
+    keepAliveAfterDrain(incoming.socket)
+  }
 
   incoming.on('data', onData)
-  incoming.on('end', cleanup)
+  incoming.on('end', onEnd)
   incoming.on('error', cleanup)
   incoming.resume()
+}
+
+/**
+ * Node 20 and 22 clear a connection's keep-alive timer on body bytes that come after the response and do not set it
+ * again, so a body drained that late would leave its connection open until the client closes it, holding
+ * `server.close()`. A timer of the same length (keepAliveTimeout and the second Node adds) takes its place and destroys
+ * the connection unless a byte came in since. None is set while Node's own is armed (Node 26 keeps it) or a response
+ * is pending (a request right behind the body), nor where `_httpMessage` is not there to tell.
+ */
+function keepAliveAfterDrain(
+  socket: Socket & { server?: { keepAliveTimeout?: number }; _httpMessage?: unknown },
+): void {
+  const keepAlive = socket.server?.keepAliveTimeout
+  if (!keepAlive || socket.timeout || !('_httpMessage' in socket) || socket._httpMessage !== null) return
+  const read = socket.bytesRead
+  setTimeout(() => {
+    if (!socket.destroyed && socket.bytesRead === read && socket._httpMessage === null) socket.destroy()
+  }, keepAlive + 1000).unref()
 }
 
 // ─── Adapter ─────────────────────────────────────────────────
@@ -1194,17 +1197,10 @@ function createOptimizedListener(
 
       if (result instanceof Promise) {
         result.then(
-          (res) => {
-            closeIfBodyUnread(nodeReq, nodeRes, hasBody)
-            safeSend(nodeRes, res, logger)
-          },
-          (err) => {
-            closeIfBodyUnread(nodeReq, nodeRes, hasBody)
-            sendError(nodeRes, err, logger)
-          },
+          (res) => safeSend(nodeRes, res, logger),
+          (err) => sendError(nodeRes, err, logger),
         )
       } else {
-        closeIfBodyUnread(nodeReq, nodeRes, hasBody)
         safeSend(nodeRes, result, logger)
       }
     } catch (error) {
@@ -1229,7 +1225,8 @@ function createNativeListener(
     let writing = false
     try {
       const method = (nodeReq.method ?? 'GET').toUpperCase()
-      if (maxBodySize !== false && method !== 'GET' && method !== 'HEAD') {
+      const hasBody = method !== 'GET' && method !== 'HEAD'
+      if (maxBodySize !== false && hasBody) {
         const clHeader = nodeReq.headers['content-length']
         if (clHeader != null && +clHeader > maxBodySize) {
           send413(nodeRes)
@@ -1237,16 +1234,15 @@ function createNativeListener(
           return
         }
       }
+      if (hasBody) nodeRes.once('close', () => drainIncoming(nodeReq))
       let request: Request
       try {
-        request = toWebRequest(nodeReq, nodeRes, port, hostname, maxBodySize)
+        request = toWebRequest(nodeReq, port, hostname, maxBodySize)
       } catch {
-        closeIfBodyUnread(nodeReq, nodeRes, method !== 'GET' && method !== 'HEAD')
         sendRefusal(nodeRes, method)
         return
       }
       const response = await handler(request)
-      closeIfBodyUnread(nodeReq, nodeRes, method !== 'GET' && method !== 'HEAD')
       writing = true
       await sendFullResponse(nodeRes, response)
     } catch (error) {
@@ -1255,13 +1251,7 @@ function createNativeListener(
   }
 }
 
-function toWebRequest(
-  nodeReq: IncomingMessage,
-  nodeRes: ServerResponse,
-  port: number,
-  hostname: string,
-  maxBodySize: number | false,
-): Request {
+function toWebRequest(nodeReq: IncomingMessage, port: number, hostname: string, maxBodySize: number | false): Request {
   const header = nodeReq.headers.host
   const host = !header ? `${hostname}:${port}` : PLAIN_HOST.test(header) ? header : 'localhost'
   const target = nodeReq.url ?? '/'
@@ -1282,22 +1272,12 @@ function toWebRequest(
   // As @miiajs/core reads it: a malformed Content-Length is no length
   const unframed = hasBody && !((cl === undefined ? Number.NaN : +cl) >= 0)
 
-  // No close listener here to drain a body, as the optimized listener has for every one: only a cancel needs it
-  let body = hasBody
-    ? (incomingBody(nodeReq, () => nodeRes.once('close', () => drainIncoming(nodeReq))) as any)
-    : undefined
+  let body = hasBody ? (incomingBody(nodeReq) as any) : undefined
   // A chunked body is capped in-stream at the request's `_bodyLimit` (null for no cap): the ceiling to start with,
   // narrowed by @miiajs/core to the matched route's own limit. Oversized declared lengths were already rejected in
-  // the listener. The slot is there without a ceiling too, so core never wraps the body in a counter of its own,
-  // which would cancel the source on exceed.
+  // the listener. The slot is there without a ceiling too, so core never wraps the body in a counter of its own.
   let request: (Request & { _bodyLimit?: number | null }) | undefined
-  if (unframed) {
-    body = limitStream(
-      body,
-      () => request?._bodyLimit ?? null,
-      () => drainIncoming(nodeReq),
-    )
-  }
+  if (unframed) body = limitStream(body, () => request?._bodyLimit ?? null)
 
   request = toRequest(`http://${host}${target}`, target, {
     method,
