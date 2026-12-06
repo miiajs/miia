@@ -12,6 +12,16 @@ export function headerValue(name: string, value: string): string {
 }
 
 /**
+ * `JSON.stringify()` that throws, as `Response.json()` does, for a value it would turn into `undefined`.
+ * @internal
+ */
+export function jsonText(value: unknown): string {
+  const text = JSON.stringify(value)
+  if (text === undefined) throw new TypeError('Value is not JSON serializable')
+  return text
+}
+
+/**
  * A body that is not sent: a stream is cancelled, so its producer stops.
  * @internal
  */
@@ -68,7 +78,7 @@ export class ResponseBuilder {
 
   // json(), text() and html() cancel a stream they replace; a value that does not serialize leaves it as the body
   json(data: unknown): this {
-    const body = JSON.stringify(data)
+    const body = jsonText(data)
     this._modified = true
     if (this._phase === 1) this._phase = 2
     this.ensureHeaders().set('Content-Type', 'application/json')

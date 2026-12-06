@@ -9,7 +9,7 @@ import { CLOSED, Container, REQUEST_CONTEXT, requestContextReplaced, type Shutdo
 import { DiscoveryService } from '../discovery/index.js'
 import { type AddRouteOptions, type GlobalGuardBinding, type MatchResult, Router } from '../router.js'
 import { compose, guardToMiddleware, type Pipeline } from '../middleware.js'
-import { BODY_HEADERS_TO_STRIP, cancelBody, headersOf, headerValue, ResponseBuilder } from '../response.js'
+import { BODY_HEADERS_TO_STRIP, cancelBody, headersOf, headerValue, jsonText, ResponseBuilder } from '../response.js'
 import {
   BadRequestException,
   errorBody,
@@ -145,7 +145,7 @@ const ERROR_HEADERS = Object.freeze({ 'content-type': 'application/json' })
 const NOT_FOUND_INIT = Object.freeze({ status: 404, headers: ERROR_HEADERS })
 const DONE = Promise.resolve()
 const IS_DENO = 'Deno' in globalThis
-// JSON.stringify can return undefined, so "not serialized" needs a value of its own
+// The pipeline did not serialize the result
 const UNSERIALIZED = Symbol('unserialized')
 
 // ─── Miia Application ───────────────────────────────────────
@@ -694,7 +694,7 @@ export class Miia {
     if (IS_DENO && res._rawHeaders && !(result instanceof Response)) assertWritableRawHeaders(res)
     let response: Response
     if (result != null && !res._modified && method !== 'HEAD' && !(result instanceof Response)) {
-      response = new Response(serialized === UNSERIALIZED ? JSON.stringify(result) : serialized, JSON_RESPONSE_INIT)
+      response = new Response(serialized === UNSERIALIZED ? jsonText(result) : serialized, JSON_RESPONSE_INIT)
     } else if (result instanceof Response) {
       if (method === 'HEAD') cancelResponseBody(result)
       const own = bodyOf(res)
@@ -1109,7 +1109,7 @@ function serializeResult(ctx: Context, value: unknown, method: string): void {
   if (value == null || value === ctx.res || value instanceof Response || method === 'HEAD') return
   const res = ctx.res
   if (hasBody(res) || isNullBodyStatus(res.getStatus())) return
-  ctx._serialized = JSON.stringify(value)
+  ctx._serialized = jsonText(value)
 }
 
 /** A returned value goes out as JSON, under the Content-Type the handler set if it set one. */

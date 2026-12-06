@@ -1,6 +1,16 @@
 import { describe, expect, it } from 'bun:test'
 import type { CanActivate, Middleware, RequestContext, ZodLike } from '../src/index.js'
-import { BadRequestException, Controller, Get, Miia, Module, Status, Use, UseGuard } from '../src/index.js'
+import {
+  BadRequestException,
+  Controller,
+  Get,
+  Miia,
+  Module,
+  ResponseBuilder,
+  Status,
+  Use,
+  UseGuard,
+} from '../src/index.js'
 
 type Handler = (ctx: RequestContext) => unknown
 
@@ -52,6 +62,13 @@ const unserializable: Record<string, () => unknown> = {
   'a throwing toJSON()': () => ({
     toJSON() {
       throw new Error('toJSON failed')
+    },
+  }),
+  'a function': () => () => 1,
+  'a symbol': () => Symbol('value'),
+  'a toJSON() that returns undefined': () => ({
+    toJSON() {
+      return undefined
     },
   }),
 }
@@ -259,6 +276,21 @@ describe('a value that does not serialize under a route pipeline of a guard or a
   }
 })
 
+describe('ctx.res.json() of a value JSON cannot express', () => {
+  for (const [kind, value] of [
+    ['undefined', undefined],
+    ['a function', () => {}],
+  ] as const) {
+    it(`${kind}: TypeError where it is called, the standard 500 from a handler`, async () => {
+      expect(() => new ResponseBuilder().json(value)).toThrow(TypeError)
+      const handler = (ctx: RequestContext) => {
+        ctx.res.json(value)
+      }
+      expect(await send(new Miia({ logger: false }).addRoute('GET', '/', handler))).toEqual(UNCAUGHT)
+    })
+  }
+})
+
 const lateHeader: Middleware = async (ctx, next) => {
   await next()
   ctx.res.header('X-Late', '1')
@@ -299,16 +331,23 @@ describe('a returned value is serialized once', () => {
         expect(counter.calls).toBe(1)
       })
 
-      it('a toJSON() that returns undefined: an empty JSON response, as before', async () => {
+      it('a toJSON() that returns undefined: the standard 500', async () => {
         const { counter, value } = counted(undefined)
-        const res = await send(setup(value))
-        expect(res).toMatchObject({ status: 200, type: 'application/json', body: '' })
+        expect(await send(setup(value))).toEqual(UNCAUGHT)
         expect(counter.calls).toBe(1)
       })
 
-      it('a returned function: an empty JSON response, as before', async () => {
-        const res = await send(setup(() => () => 1))
-        expect(res).toMatchObject({ status: 200, type: 'application/json', body: '' })
+      it('a returned function: the standard 500', async () => {
+        expect(await send(setup(() => () => 1))).toEqual(UNCAUGHT)
+      })
+
+      it('a returned symbol: the standard 500', async () => {
+        expect(await send(setup(() => Symbol('value')))).toEqual(UNCAUGHT)
+      })
+
+      it('a returned undefined or null: an empty 200', async () => {
+        expect(await send(setup(() => undefined))).toMatchObject({ status: 200, type: null, body: '' })
+        expect(await send(setup(() => null))).toMatchObject({ status: 200, type: null, body: '' })
       })
 
       it('HEAD never serializes it', async () => {
