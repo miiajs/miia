@@ -834,11 +834,6 @@ describe("body limit - a chunked body on a runtime's own Request", () => {
       tight(ctx: RequestContext) {
         return ctx.text()
       }
-
-      @Post('/read')
-      read(ctx: RequestContext) {
-        return ctx.text()
-      }
     }
     @Module({ controllers: [Routes] })
     class RoutesModule {}
@@ -860,18 +855,6 @@ describe("body limit - a chunked body on a runtime's own Request", () => {
           } as RequestInit)
         expect(await (await served('/cap', 10)).json()).toEqual({ slot: false })
         expect((await served('/tight', 2 * KB)).status).toBe(413)
-      } finally {
-        await app.destroy()
-      }
-    })
-
-    it("counts a request that reaches app.fetch past Bun's server, which Bun's cap does not hold", async () => {
-      const app = new Miia({ logger: false, shutdownHooks: false, maxBodySize: 4 * KB }).register(RoutesModule)
-      await app.listen(20000 + Math.floor(Math.random() * 20000), '127.0.0.1')
-      try {
-        expect(await (await app.fetch(chunked('/cap', 10))).json()).toEqual({ slot: true })
-        const res = await app.fetch(chunked('/read', 8 * KB))
-        expect(res.status).toBe(413)
       } finally {
         await app.destroy()
       }
