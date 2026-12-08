@@ -145,18 +145,14 @@ for (const mode of ['optimized', 'native'] as const) {
     }
 
     for (const [name, handler] of handlers) {
-      it(`${name}, a header value node:http refuses: a 500 with none of the headers, and the connection closed`, {
+      it(`${name}, a header value node:http refuses: the connection closed without an answer, and the error logged`, {
         timeout: 5000,
       }, async () => {
         const { port, errors } = await start(mode, handler)
         const { socket, conn } = await get(port)
         try {
           assert.ok(await conn.closedWithin(1000), `the connection was held: ${conn.received().slice(0, 200)}`)
-          const head = headOf(conn.received())
-          assert.equal(head[0], 'http/1.1 500 internal server error')
-          assert.ok(head.includes('connection: close'), head.join(' | '))
-          assert.ok(!head.some((line) => line.startsWith('x-a:') || line.startsWith('x-b:')), head.join(' | '))
-          assert.ok(conn.received().includes(BODY_500), conn.received())
+          assert.equal(conn.received(), '')
           assert.equal(errors.length, 1)
           assert.match(errors[0], /Invalid character in header content/)
         } finally {
@@ -167,8 +163,7 @@ for (const mode of ['optimized', 'native'] as const) {
     }
 
     for (const status of [204, 304]) {
-      // writeHead(204 | 304) marks the response bodiless before the header values fail: the 500 has no framing
-      it(`the same on a ${status}: the 500 goes out and the connection is closed at once`, {
+      it(`the same on a ${status}: the connection closed at once without an answer`, {
         timeout: 5000,
       }, async () => {
         const { port, errors } = await start(
@@ -179,10 +174,7 @@ for (const mode of ['optimized', 'native'] as const) {
         try {
           // Well inside the keep-alive timeout (5 s): only a close by the server ends this response
           assert.ok(await conn.closedWithin(1000), `the connection was held: ${conn.received().slice(0, 200)}`)
-          const head = headOf(conn.received())
-          assert.equal(head[0], 'http/1.1 500 internal server error')
-          assert.ok(head.includes('connection: close'), head.join(' | '))
-          assert.ok(!head.some((line) => line.startsWith('x-a:')), head.join(' | '))
+          assert.equal(conn.received(), '')
           assert.equal(errors.length, 1)
         } finally {
           socket.destroy()
@@ -191,7 +183,9 @@ for (const mode of ['optimized', 'native'] as const) {
       })
     }
 
-    it('a POST whose body the handler never read: a 500 with Connection: close', { timeout: 5000 }, async () => {
+    it('a POST whose body the handler never read: the connection closed without an answer', {
+      timeout: 5000,
+    }, async () => {
       const { port, errors } = await start(
         mode,
         serving(() => unwritable()),
@@ -201,10 +195,7 @@ for (const mode of ['optimized', 'native'] as const) {
         // Over the 100KB buffer threshold, so the body is a stream nobody reads; most of it is never sent
         socket.write('POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 200000\r\n\r\nabc')
         assert.ok(await conn.closedWithin(2000), `the connection was held: ${conn.received().slice(0, 200)}`)
-        const head = headOf(conn.received())
-        assert.equal(head[0], 'http/1.1 500 internal server error')
-        assert.ok(head.includes('connection: close'), head.join(' | '))
-        assert.ok(conn.received().includes(BODY_500), conn.received())
+        assert.equal(conn.received(), '')
         assert.equal(errors.length, 1)
       } finally {
         socket.destroy()
@@ -282,26 +273,6 @@ for (const mode of ['optimized', 'native'] as const) {
     })
   })
 }
-
-describe('optimized mode: headers a failed write had already set', () => {
-  it('are not on the 500', { timeout: 5000 }, async () => {
-    // A plain object is written key by key, so `x-b` is set before `x-a` fails
-    const { port } = await start(
-      'optimized',
-      serving(() => new Response('x', { headers: { 'x-b': 'ok', 'x-a': 'a\x01b' } })),
-    )
-    const { socket, conn } = await get(port)
-    try {
-      assert.ok(await conn.closedWithin(1000), `the connection was held: ${conn.received().slice(0, 200)}`)
-      const head = headOf(conn.received())
-      assert.equal(head[0], 'http/1.1 500 internal server error')
-      assert.ok(!head.some((line) => line.startsWith('x-b:')), head.join(' | '))
-      assert.ok(conn.received().includes(BODY_500), conn.received())
-    } finally {
-      socket.destroy()
-    }
-  })
-})
 
 describe('optimized mode: the status of a Response', () => {
   it('is checked as a real Response checks it', async () => {

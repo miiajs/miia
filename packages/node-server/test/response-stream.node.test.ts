@@ -317,7 +317,7 @@ for (const mode of ['optimized', 'native'] as const) {
   })
 
   describe(`${mode} mode: a streamed response that is not written`, () => {
-    it('a header node:http refuses: the source is cancelled and the client gets the 500', {
+    it('a header node:http refuses: the source is cancelled and the connection closed without an answer', {
       timeout: 5000,
     }, async () => {
       const source = idle('x')
@@ -328,9 +328,7 @@ for (const mode of ['optimized', 'native'] as const) {
       const { socket, conn } = await get(port)
       try {
         assert.ok(await conn.closedWithin(1000), `the connection was held: ${conn.received().slice(0, 200)}`)
-        const head = headOf(conn.received())
-        assert.equal(head[0], 'http/1.1 500 internal server error')
-        assert.ok(head.includes('connection: close'), head.join(' | '))
+        assert.equal(conn.received(), '')
         assert.ok(await waitFor(source.cancelled, 1000), 'the source was not cancelled')
         assert.equal(errors.length, 1)
       } finally {

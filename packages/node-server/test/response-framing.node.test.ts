@@ -293,8 +293,6 @@ function idle(chunks: string[]): { stream: ReadableStream<Uint8Array>; cancelled
   return { stream, cancelled: () => cancelled }
 }
 
-const BODY_500 = JSON.stringify({ statusCode: 500, error: 'Internal Server Error', message: 'Internal Server Error' })
-
 describe('optimized mode: an in-memory body and the Content-Length its headers declare', () => {
   for (const [shapeName, shape] of shapes) {
     for (const body of ['0123456789', encoder.encode('0123456789')]) {
@@ -596,46 +594,5 @@ for (const mode of ['optimized', 'native'] as const) {
         })
       }
     }
-  })
-
-  describe(`${mode} mode: a header node:http refuses next to a declared Content-Length`, () => {
-    const bodies: [string, () => BodyInit][] = [
-      ['an in-memory body', () => '0123'],
-      ['a streamed body', () => closed(['0123'])],
-    ]
-    for (const [name, body] of bodies) {
-      for (const [shapeName, shape] of mode === 'optimized' ? shapes : shapes.slice(1, 2)) {
-        it(`${name}, ${shapeName}: the 500 goes out under its own length`, async () => {
-          const { port, errors } = await start(
-            mode,
-            () => new Response(body(), { headers: shape({ 'content-length': '4', 'x-a': 'a\x01b' }) }),
-          )
-          const wire = await send(port, [['GET', '/']])
-          const result = await wire.settle()
-          assert.equal(result.answers.length, 1, show(result))
-          const [answer] = result.answers
-          assert.equal(answer.status, 500)
-          assert.deepEqual(lengthsOf(answer), [String(BODY_500.length)])
-          assert.equal(answer.body, BODY_500)
-          assert.equal(result.rest, '')
-          assert.equal(errors.length, 1)
-        })
-      }
-    }
-
-    it('on a 204: the 500 goes out with no length, since node:http sends it no body', async () => {
-      const { port, errors } = await start(
-        mode,
-        () => new Response(null, { status: 204, headers: new Headers({ 'content-length': '4', 'x-a': 'a\x01b' }) }),
-      )
-      const wire = await send(port, [['GET', '/']])
-      const result = await wire.settle()
-      assert.equal(result.answers.length, 1, show(result))
-      const [answer] = result.answers
-      assert.equal(answer.status, 500)
-      assert.deepEqual(lengthsOf(answer), [])
-      assert.ok(answer.complete, 'the connection was held')
-      assert.equal(errors.length, 1)
-    })
   })
 }

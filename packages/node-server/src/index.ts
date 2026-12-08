@@ -778,24 +778,13 @@ function sendRefusal(nodeRes: ServerResponse, method: string): void {
 function sendError(nodeRes: ServerResponse, error: unknown, logger: LoggerLike, failedWrite = false): void {
   if (nodeRes.closed || nodeRes.destroyed) return
   logger.error('Unhandled error', error instanceof Error ? (error.stack ?? error.message) : String(error), 'NodeServer')
-  // A response under way cannot be completed, and the client must not take the part it got for the whole body
-  if (nodeRes.headersSent) {
+  // A response under way, or one node:http refused to write, cannot be completed
+  if (nodeRes.headersSent || failedWrite) {
     nodeRes.destroy()
     return
   }
-  if (failedWrite) {
-    for (const name of nodeRes.getHeaderNames()) nodeRes.removeHeader(name)
-    // writeHead(204 | 304, ...) marks the response bodiless before it checks the header values: the 500 then goes
-    // out with no body or framing, and only the close ends it
-    nodeRes.setHeader('Connection', 'close')
-    nodeRes.statusMessage = 'Internal Server Error'
-  }
   const body = JSON.stringify({ statusCode: 500, error: 'Internal Server Error', message: 'Internal Server Error' })
-  // Its own length, or node:http may send the one a writeHead() that threw on a later header left behind; none after a
-  // writeHead(204 | 304), which leaves the 500 no body to measure
-  const headers: OutgoingHttpHeaders = { 'Content-Type': 'application/json' }
-  if (nodeRes.statusCode !== 204 && nodeRes.statusCode !== 304) headers['Content-Length'] = Buffer.byteLength(body)
-  nodeRes.writeHead(500, headers)
+  nodeRes.writeHead(500, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) })
   nodeRes.end(body)
 }
 
