@@ -681,9 +681,8 @@ function onSocketClose(socket: Socket, watcher: () => void): () => void {
  * out whole - the client gone, a write that throws - has its source cancelled, so a producer (SSE) stops. A HEAD
  * response gets its head only: node:http drops every write to it, so the body is cancelled unread.
  *
- * A declared Content-Length is counted against, as uws-server's streamFixed() does: the chunk that completes the body
- * is held until the source ends, so a source that turns out longer or shorter throws before the response is ended -
- * the caller closes the connection - and a complete body goes out with its last chunk.
+ * A declared Content-Length is held by `strictContentLength`: node:http throws from the `write()` that runs past it or
+ * the `end()` short of it, and the caller closes the connection.
  */
 async function sendFullResponse(nodeRes: ServerResponse, response: Response): Promise<void> {
   const body = response.body
@@ -695,14 +694,13 @@ async function sendFullResponse(nodeRes: ServerResponse, response: Response): Pr
     return
   }
 
-  let total = -1
   try {
     const headers = headersToObject(response.headers)
     const declared = headers['content-length'] as string | undefined
     if (declared !== undefined) {
       if (body !== null || response.status === 304 || nodeRes.req.method === 'HEAD') {
-        if (DECLARED_LENGTH.test(declared)) total = Number(declared)
-        else delete headers['content-length']
+        if (!DECLARED_LENGTH.test(declared)) delete headers['content-length']
+        else if (body !== null && nodeRes.req.method !== 'HEAD') nodeRes.strictContentLength = true
       } else if (response.status === 204 || response.status < 200) {
         delete headers['content-length']
       } else {
@@ -736,32 +734,15 @@ async function sendFullResponse(nodeRes: ServerResponse, response: Response): Pr
     wake?.()
   })
   let complete = false
-  let sent = 0
-  let last: Uint8Array | string | null = null
   try {
     while (true) {
       const { done, value } = await reader.read()
-      // Our own cancel resolves the pending read with done: a client gone is not a body complete, nor a short one
+      // Our own cancel resolves the pending read with done: a client gone is not a body complete
       if (done) {
         complete = !gone
-        if (complete && sent < total) {
-          complete = false
-          throw lengthMismatch(total, sent)
-        }
         break
       }
       if (gone || nodeRes.destroyed || nodeRes.writableEnded) break
-      if (total >= 0) {
-        const chunk: Uint8Array | string = value
-        const size = typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.byteLength
-        if (size === 0) continue
-        if (sent + size > total) throw lengthMismatch(total, sent + size)
-        sent += size
-        if (sent === total) {
-          last = chunk
-          continue
-        }
-      }
       if (!nodeRes.write(value)) {
         const drained = Promise.withResolvers<void>()
         wake = drained.resolve
@@ -776,20 +757,8 @@ async function sendFullResponse(nodeRes: ServerResponse, response: Response): Pr
     if (!complete) reader.cancel().catch(() => {})
     reader.releaseLock()
     // Not ended: a body cut off by its source or its client must not look complete
-    if (complete && !nodeRes.writableEnded) {
-      if (last === null) nodeRes.end()
-      else nodeRes.end(last)
-    }
+    if (complete && !nodeRes.writableEnded) nodeRes.end()
   }
-}
-
-/** A streamed body that turned out longer or shorter than the Content-Length its response declared. */
-function lengthMismatch(declared: number, seen: number): Error {
-  return new Error(
-    seen > declared
-      ? `Response body is longer than its Content-Length of ${declared}: at least ${seen} bytes`
-      : `Response body is shorter than its Content-Length of ${declared}: ${seen} bytes`,
-  )
 }
 
 /**

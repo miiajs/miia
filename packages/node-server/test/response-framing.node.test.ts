@@ -344,10 +344,7 @@ describe('native mode: an in-memory body the declared Content-Length disagrees w
       )
       assertCutOff(await exchange(port))
       assert.equal(errors.length, 1, errors.join('\n'))
-      assert.match(
-        errors[0],
-        new RegExp(`Content-Length of ${declared}: ${kind === 'longer' ? 'at least ' : ''}10 bytes`),
-      )
+      assert.match(errors[0], /ERR_HTTP_CONTENT_LENGTH_MISMATCH/)
     })
   }
 })
@@ -439,16 +436,21 @@ for (const mode of ['optimized', 'native'] as const) {
   })
 
   describe(`${mode} mode: a streamed body under a declared Content-Length`, () => {
-    it('longer, the chunk that completes it followed by more: nothing of it sent, the source cancelled', async () => {
+    it('longer, the chunk that completes it followed by more: whole, then the connection closed, the source cancelled', async () => {
       const source = endless(['0123', '4567'], 20)
       const { port, errors } = await start(
         mode,
         () => new Response(source.stream, { headers: { 'content-length': '4' } }),
       )
-      assertCutOff(await exchange(port))
+      const result = await exchange(port)
+      assert.ok(result.closed, `the connection was held: ${show(result)}`)
+      assert.equal(result.answers.length, 1, show(result))
+      assert.ok(result.answers[0].complete, 'the first answer is not complete')
+      assert.equal(result.answers[0].body, '0123')
+      assert.equal(result.rest, '')
       assert.ok(await waitFor(source.cancelled, 1000), 'the source was not cancelled')
       assert.equal(errors.length, 1, errors.join('\n'))
-      assert.match(errors[0], /longer than its Content-Length of 4: at least 8 bytes/)
+      assert.match(errors[0], /ERR_HTTP_CONTENT_LENGTH_MISMATCH/)
     })
 
     it('longer, a chunk that runs past it: cut off at the chunks before, the source cancelled', async () => {
@@ -462,12 +464,12 @@ for (const mode of ['optimized', 'native'] as const) {
       assert.equal(result.answers[0]?.body, '0123')
       assert.ok(await waitFor(source.cancelled, 1000), 'the source was not cancelled')
       assert.equal(errors.length, 1, errors.join('\n'))
-      assert.match(errors[0], /longer than its Content-Length of 6: at least 8 bytes/)
+      assert.match(errors[0], /ERR_HTTP_CONTENT_LENGTH_MISMATCH/)
     })
 
-    for (const [name, chunks, sent] of [
-      ['shorter', ['0123'], 4],
-      ['empty', [], 0],
+    for (const [name, chunks] of [
+      ['shorter', ['0123']],
+      ['empty', []],
     ] as const) {
       it(`${name}: the connection closed without a complete answer, and the mismatch logged`, async () => {
         const { port, errors } = await start(
@@ -476,7 +478,7 @@ for (const mode of ['optimized', 'native'] as const) {
         )
         assertCutOff(await exchange(port))
         assert.equal(errors.length, 1, errors.join('\n'))
-        assert.match(errors[0], new RegExp(`shorter than its Content-Length of 10: ${sent} bytes`))
+        assert.match(errors[0], /ERR_HTTP_CONTENT_LENGTH_MISMATCH/)
       })
     }
 
@@ -513,33 +515,6 @@ for (const mode of ['optimized', 'native'] as const) {
       const first = assertBothIntact(await exchange(port))
       assert.deepEqual(lengthsOf(first), ['12'])
       assert.equal(first.body, Buffer.from('héllowörld').toString('latin1'))
-      assert.deepEqual(errors, [])
-    })
-
-    it('exact, a source that closes late: the last chunk goes out at the close, whole', async () => {
-      let close = () => {}
-      const { port, errors } = await start(mode, () => {
-        const stream = new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(encoder.encode('01234'))
-            controller.enqueue(encoder.encode('56789'))
-            close = () => controller.close()
-          },
-        })
-        return new Response(stream, { headers: { 'content-length': '10' } })
-      })
-      const wire = await send(port, [
-        ['GET', '/'],
-        ['GET', '/next'],
-      ])
-      assert.ok(await waitFor(() => wire.read().answers[0]?.body === '01234', 2000), 'the first chunk did not arrive')
-      await sleep(100)
-      const before = wire.read()
-      assert.equal(before.answers[0].body, '01234')
-      assert.ok(!before.answers[0].complete, 'the body went out before its source ended')
-      close()
-      const first = assertBothIntact(await wire.settle())
-      assert.equal(first.body, '0123456789')
       assert.deepEqual(errors, [])
     })
 
@@ -592,7 +567,7 @@ for (const mode of ['optimized', 'native'] as const) {
   describe(`${mode} mode: a client gone from a streamed body under a declared Content-Length`, () => {
     for (const [name, chunks] of [
       ['part of the body sent', ['01234']],
-      ['the chunk that completes it held', ['0123456789']],
+      ['all of the body sent, the source still open', ['0123456789']],
     ] as const) {
       for (const queued of [false, true]) {
         it(`${name}${queued ? ', queued behind an open response' : ''}: nothing logged, the sources cancelled`, {

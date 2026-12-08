@@ -215,7 +215,7 @@ describe('optimized mode: a response of the platform class returned through core
     const { received, closed } = await exchange(port, '/gzip')
     assert.deepEqual({ complete: isComplete(received), closed }, { complete: false, closed: true }, received)
     assert.equal(errors.length, 1, errors.join('\n'))
-    assert.match(errors[0], new RegExp(`longer than its Content-Length of ${GZIPPED.length}\\b`))
+    assert.match(errors[0], /ERR_HTTP_CONTENT_LENGTH_MISMATCH/)
   })
 
   it('a gzip upstream passed on without its encoding and length: the decoded body', async () => {
