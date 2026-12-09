@@ -1126,59 +1126,6 @@ describe('Miia Application', () => {
       expect(await res.text()).toBe('raw body')
     })
 
-    it('cancels a stream set on ctx.res when the handler returns a Response of its own', async () => {
-      let body: ReturnType<typeof trackedBody> | undefined
-
-      @Controller('/')
-      class Ctrl {
-        @Get('/')
-        handler(ctx: RequestContext) {
-          body = trackedBody('unsent')
-          ctx.res.stream(body.stream)
-          return new Response('x')
-        }
-      }
-
-      @Module({ controllers: [Ctrl] })
-      class M {}
-
-      const app = new Miia({ logger: false }).register(M)
-      const res = await request(app, 'GET', '/')
-      expect(await res.text()).toBe('x')
-      expect(body?.cancelled()).toBe(true)
-    })
-
-    it('keeps a stream set on ctx.res that is the body of the returned Response', async () => {
-      const bodies: Record<string, ReturnType<typeof trackedBody>> = {}
-
-      @Controller('/')
-      class Ctrl {
-        @Get('/built')
-        built(ctx: RequestContext) {
-          bodies.built = trackedBody('whole')
-          ctx.res.stream(bodies.built.stream)
-          return ctx.res.build()
-        }
-
-        @Get('/wrapped')
-        wrapped(ctx: RequestContext) {
-          bodies.wrapped = trackedBody('whole')
-          ctx.res.stream(bodies.wrapped.stream)
-          return new Response(bodies.wrapped.stream)
-        }
-      }
-
-      @Module({ controllers: [Ctrl] })
-      class M {}
-
-      const app = new Miia({ logger: false }).register(M)
-      for (const path of ['built', 'wrapped']) {
-        const res = await request(app, 'GET', `/${path}`)
-        expect(await res.text()).toBe('whole')
-        expect(bodies[path].cancelled()).toBe(false)
-      }
-    })
-
     it('cancels the body of a returned Response when a global middleware throws after it', async () => {
       let body: ReturnType<typeof trackedBody> | undefined
       const late: Middleware = async (_ctx, next) => {

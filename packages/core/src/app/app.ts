@@ -672,13 +672,12 @@ export class Miia {
    * middleware already set is kept, under its own Content-Type, for GET and HEAD alike; HEAD never
    * serializes the result, it only gets the Content-Type a GET would, and a stream set on `ctx.res` or the
    * body of a returned Response is cancelled. Under 204, 205 or 304 there is no body at all: the result is
-   * dropped, and a body set on `ctx.res` too. A returned Response wins over `ctx.res`, whose stream is
-   * cancelled unless it is that Response's body. A body or a redirect a middleware writes to `ctx.res` after
-   * the handler returned wins in turn: the result is dropped whatever it is, a Response with its body
-   * cancelled unless `ctx.res` holds it, and the response is built from `ctx.res`. A returned `ctx.res` is no
-   * result: the response is built from it. A result a pipeline serialized as the handler returned it
-   * (`serializeResult()`) goes out as that text; one it did not - no pipeline, or a status without a body that a
-   * middleware changed after it - is serialized here.
+   * dropped, and a body set on `ctx.res` too. A returned Response wins over `ctx.res`. A body or a redirect a
+   * middleware writes to `ctx.res` after the handler returned wins in turn: the result is dropped whatever it
+   * is, a Response with its body cancelled unless `ctx.res` holds it, and the response is built from
+   * `ctx.res`. A returned `ctx.res` is no result: the response is built from it. A result a pipeline
+   * serialized as the handler returned it (`serializeResult()`) goes out as that text; one it did not - no
+   * pipeline, or a status without a body that a middleware changed after it - is serialized here.
    */
   private respond(result: unknown, ctx: Context, method: string): Response {
     const res = ctx.res
@@ -687,7 +686,7 @@ export class Miia {
     if (serialized !== UNSERIALIZED) ctx._serialized = UNSERIALIZED
     if (result === res) result = undefined
     if (res._phase === 2) {
-      if (result instanceof Response) cancelReplaced(result, res)
+      if (result instanceof Response) cancelResponseBody(result, bodyOf(res))
       result = undefined
     }
     if (IS_DENO && res._rawHeaders && !(result instanceof Response)) assertWritableRawHeaders(res)
@@ -696,8 +695,6 @@ export class Miia {
       response = new Response(serialized === UNSERIALIZED ? jsonText(result) : serialized, JSON_RESPONSE_INIT)
     } else if (result instanceof Response) {
       if (method === 'HEAD') cancelResponseBody(result)
-      const own = bodyOf(res)
-      if (own instanceof ReadableStream) cancelUnlessBodyOf(own, result)
       if (IS_DENO) assertWritableHeaders(result.headers)
       response = method === 'HEAD' ? new Response(null, { status: result.status, headers: result.headers }) : result
     } else if (isNullBodyStatus(res.getStatus())) {
@@ -1014,38 +1011,19 @@ function isNullBodyStatus(status: number): boolean {
 }
 
 /**
- * The body of a returned Response that is not sent. Best effort: in the adapters' optimized mode `body` builds the real
- * Response, which can refuse an init the light one took (a `statusText` that is not a ByteString).
+ * The body of a returned Response that is not sent, unless it is `keep`. Best effort: in the adapters' optimized mode
+ * `body` builds the real Response, which can refuse an init the light one took (a `statusText` that is not a ByteString).
  */
-function cancelResponseBody(response: Response): void {
+function cancelResponseBody(response: Response, keep?: unknown): void {
   try {
-    cancelBody(response.body)
+    const body = response.body
+    if (body !== keep) cancelBody(body)
   } catch {}
 }
 
 /** A result that never became the response: the body of a returned Response is cancelled. */
 function cancelResult(result: unknown): void {
   if (result instanceof Response) cancelResponseBody(result)
-}
-
-/**
- * A stream set on `ctx.res` when the handler returned a Response of its own. Kept when it is that Response's body
- * (`return ctx.res.build()`, `new Response(stream)`); a body the Response cannot give is not sent either.
- */
-function cancelUnlessBodyOf(stream: ReadableStream, response: Response): void {
-  let body: ReadableStream | null = null
-  try {
-    body = response.body
-  } catch {}
-  if (body !== stream) cancelBody(stream)
-}
-
-/** A returned Response a later write to `ctx.res` replaced. Its body is kept when `ctx.res` holds it to send. */
-function cancelReplaced(response: Response, res: ResponseBuilder): void {
-  try {
-    const body = response.body
-    if (body !== bodyOf(res)) cancelBody(body)
-  } catch {}
 }
 
 /** The response of a null body status: a body set on `ctx.res` is dropped with the headers that described it. */
