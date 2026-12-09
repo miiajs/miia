@@ -817,17 +817,16 @@ export class Miia {
     }
 
     const status = httpError.statusCode
-    const empty = isNullBodyStatus(status)
-    const body = empty || ctx.req.method === 'HEAD' ? null : JSON.stringify(httpError.toJSON())
+    const body = ctx.req.method === 'HEAD' ? null : JSON.stringify(httpError.toJSON())
 
     // Preserve middleware-set headers (CORS, X-Request-Id, tracing, Set-Cookie, ...). Edited in place, not
     // copied: the response is the last use of them, only an onDestroy() reaching ctx.res through
     // REQUEST_CONTEXT would see the edit.
     const headers = headersOf(ctx.res)
-    if (headers === null) return new Response(body, empty ? { status } : { status, headers: ERROR_HEADERS })
+    if (headers === null) return new Response(body, { status, headers: ERROR_HEADERS })
     for (const name of BODY_HEADERS_TO_STRIP) headers.delete(name)
     if (IS_DENO && ctx.res._rawHeaders) dropUnwritableHeaders(headers)
-    if (!empty) headers.set('Content-Type', 'application/json')
+    headers.set('Content-Type', 'application/json')
     return new Response(body, { status, headers })
   }
 }
@@ -1001,9 +1000,12 @@ export function dropUnwritableHeaders(headers: Headers): void {
   for (const name of unwritable) headers.delete(name)
 }
 
-/** `new Response()` throws for a status outside 200..599, so an exception with one cannot be the error response. */
+/**
+ * `new Response()` throws for a status outside 200..599, and one without a body cannot carry the JSON of the error, so
+ * an exception with either cannot be the error response.
+ */
 function isResponseStatus(code: number): boolean {
-  return Number.isInteger(code) && code >= 200 && code <= 599
+  return Number.isInteger(code) && code >= 200 && code <= 599 && !isNullBodyStatus(code)
 }
 
 /** 204, 205 and 304: a response with one of these statuses has no body. */

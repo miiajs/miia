@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import * as http from 'node:http'
 import * as net from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { HttpException, Miia, PayloadTooLargeException } from '@miiajs/core'
+import { Miia, PayloadTooLargeException } from '@miiajs/core'
 import { serve } from '../dist/index.js'
 
 function request(
@@ -385,36 +385,6 @@ describe('uws-server', () => {
       assert.equal(splitHead(rest)[1], 'hello')
       assert.equal(cancelled, 1)
     })
-  })
-
-  // ── Null body statuses through Miia ───────────────────────
-
-  describe('null body statuses through Miia', () => {
-    for (const mode of ['optimized', 'native'] as const) {
-      it(`should answer an HttpException(304) with no body (${mode} mode)`, async () => {
-        const port = nextPort++
-        const app = new Miia({ logger: false, shutdownHooks: false })
-        app.addRoute('GET', '/gone', () => {
-          throw new HttpException(304, 'x')
-        })
-        app.addRoute('GET', '/next', () => ({ next: true }))
-        await app.listen(port, '127.0.0.1', (options) => serve({ ...options, mode }))
-        try {
-          const received = await exchange(
-            port,
-            'GET /gone HTTP/1.1\r\nHost: localhost\r\n\r\nGET /next HTTP/1.1\r\nHost: localhost\r\n\r\n',
-            /\{"next":true\}/,
-          )
-          const [head, rest] = splitHead(received)
-          assert.match(head, /^http\/1\.1 304\b/)
-          assert.doesNotMatch(head, /content-type/)
-          assert.match(rest, /^HTTP\/1\.1 200\b/)
-          assert.ok(splitHead(rest)[1].includes('{"next":true}'), rest)
-        } finally {
-          await app.destroy()
-        }
-      })
-    }
   })
 
   // ── Response types ────────────────────────────────────────

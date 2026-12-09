@@ -1793,7 +1793,7 @@ describe('Miia Application', () => {
   })
 
   describe('statuses without a body (204, 205, 304)', () => {
-    it('answers an HttpException with that status and no body, keeping middleware headers', async () => {
+    it('answers an HttpException with that status with the standard 500, keeping middleware headers', async () => {
       const requestId: Middleware = async (ctx, next) => {
         ctx.res.header('X-Request-Id', 'req-9')
         await next()
@@ -1813,10 +1813,14 @@ describe('Miia Application', () => {
       const app = new Miia({ logger: false }).register(M).use(requestId)
       for (const code of [204, 205, 304]) {
         const res = await request(app, 'GET', `/${code}`)
-        expect(res.status).toBe(code)
-        expect(await res.text()).toBe('')
-        expect(res.headers.get('content-type')).toBeNull()
+        expect(res.status).toBe(500)
+        expect(res.headers.get('content-type')).toBe('application/json')
         expect(res.headers.get('x-request-id')).toBe('req-9')
+        expect(await res.json()).toEqual({
+          statusCode: 500,
+          error: 'Internal Server Error',
+          message: 'Internal Server Error',
+        })
       }
     })
 
