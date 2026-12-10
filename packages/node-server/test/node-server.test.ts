@@ -426,27 +426,19 @@ describe('node-server', () => {
       return { status: Number(text.split(' ')[1]), body: text.slice(sep + 4) }
     }
 
-    /** Answers with the URL and the body it read, under a Content-Length so that native mode does not chunk it. */
+    /** Answers with the URL and the body it read. */
     async function echo(req: Request): Promise<Response> {
       const json = JSON.stringify({ url: req.url, text: await req.text() })
       return new Response(json, { headers: { 'content-length': String(Buffer.byteLength(json)) } })
     }
 
     for (const host of ['x:99999', '[::1']) {
-      it(`optimized mode: the body is read under Host ${host}, and req.url keeps it as Bun and Deno do`, async () => {
+      it(`the body is read under Host ${host}, and req.url keeps it as Bun and Deno do`, async () => {
         const port = nextPort++
         server = await serve({ port, fetch: echo })
         const res = await post(port, host)
         expect(res.status).toBe(200)
         expect(JSON.parse(res.body)).toEqual({ url: `http://${host}/p?q=1`, text: 'hello' })
-      })
-
-      it(`native mode: the request under Host ${host} is built on http://localhost`, async () => {
-        const port = nextPort++
-        server = await serve({ port, mode: 'native', fetch: echo })
-        const res = await post(port, host)
-        expect(res.status).toBe(200)
-        expect(JSON.parse(res.body)).toEqual({ url: 'http://localhost/p?q=1', text: 'hello' })
       })
     }
   })
@@ -742,70 +734,6 @@ describe('node-server', () => {
     })
   })
 
-  // ── Native mode ───────────────────────────────────────────
-
-  describe('native mode', () => {
-    it('should handle GET in native mode', async () => {
-      const port = nextPort++
-      server = await serve({
-        port,
-        mode: 'native',
-        fetch: (req) => {
-          const url = new URL(req.url)
-          return new Response(JSON.stringify({ path: url.pathname, method: req.method }), {
-            headers: { 'Content-Type': 'application/json' },
-          })
-        },
-      })
-
-      const res = await request(`http://localhost:${port}/native`)
-      expect(res.status).toBe(200)
-      const body = JSON.parse(res.body)
-      expect(body.path).toBe('/native')
-      expect(body.method).toBe('GET')
-    })
-
-    it('should handle POST with body in native mode', async () => {
-      const port = nextPort++
-      server = await serve({
-        port,
-        mode: 'native',
-        fetch: async (req) => {
-          const body = await req.json()
-          return new Response(JSON.stringify({ received: body }), {
-            headers: { 'Content-Type': 'application/json' },
-          })
-        },
-      })
-
-      const res = await request(`http://localhost:${port}/data`, {
-        method: 'POST',
-        body: JSON.stringify({ mode: 'native' }),
-        headers: { 'Content-Type': 'application/json' },
-      })
-      expect(res.status).toBe(200)
-      expect(JSON.parse(res.body).received).toEqual({ mode: 'native' })
-    })
-
-    it('should forward response headers in native mode', async () => {
-      const port = nextPort++
-      server = await serve({
-        port,
-        mode: 'native',
-        fetch: () =>
-          new Response('ok', {
-            status: 201,
-            headers: { 'X-Native': 'yes', 'Content-Type': 'text/plain' },
-          }),
-      })
-
-      const res = await request(`http://localhost:${port}/headers`)
-      expect(res.status).toBe(201)
-      expect(res.headers['x-native']).toBe('yes')
-      expect(res.body).toBe('ok')
-    })
-  })
-
   // ── Options ───────────────────────────────────────────────
 
   describe('options', () => {
@@ -834,7 +762,7 @@ describe('node-server', () => {
   // ── Lifecycle ─────────────────────────────────────────────
 
   describe('lifecycle', () => {
-    it('should restore globalThis.Response after close in optimized mode', async () => {
+    it('should restore globalThis.Response after close', async () => {
       const Original = globalThis.Response
       const port = nextPort++
       server = await serve({
@@ -956,43 +884,41 @@ describe('node-server', () => {
 
     // On Node this is test/early-413.node.test.ts (`bun run test:node-server`); here it keeps Bun's node:http, which
     // handles the socket its own way, from losing the 413 to what the adapter does with the body
-    for (const mode of ['optimized', 'native'] as const) {
-      it(`${mode} mode: a client uploading the body gets the 413, every time`, async () => {
-        const port = nextPort++
-        server = await serve({ port, mode, maxBodySize: 1000, fetch: () => new Response('ok') })
-        const size = 64_000_000
-        const chunk = Buffer.alloc(65_536, 97)
-        for (let attempt = 1; attempt <= 10; attempt++) {
-          const socket = net.connect(port, '127.0.0.1')
-          await once(socket, 'connect')
-          let received = ''
-          let closed = false
-          socket.setEncoding('latin1')
-          socket.on('data', (data: string) => {
-            received += data
-          })
-          socket.on('error', () => {})
-          socket.on('close', () => {
-            closed = true
-          })
-          socket.write(`POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${size}\r\n\r\n`)
-          for (let sent = 0; sent < size && socket.writable; sent += chunk.length) {
-            if (!socket.write(chunk.subarray(0, size - sent))) {
-              await new Promise((resolve) => {
-                socket.once('drain', resolve)
-                socket.once('close', resolve)
-              })
-            }
+    it('a client uploading the body gets the 413, every time', async () => {
+      const port = nextPort++
+      server = await serve({ port, maxBodySize: 1000, fetch: () => new Response('ok') })
+      const size = 64_000_000
+      const chunk = Buffer.alloc(65_536, 97)
+      for (let attempt = 1; attempt <= 10; attempt++) {
+        const socket = net.connect(port, '127.0.0.1')
+        await once(socket, 'connect')
+        let received = ''
+        let closed = false
+        socket.setEncoding('latin1')
+        socket.on('data', (data: string) => {
+          received += data
+        })
+        socket.on('error', () => {})
+        socket.on('close', () => {
+          closed = true
+        })
+        socket.write(`POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${size}\r\n\r\n`)
+        for (let sent = 0; sent < size && socket.writable; sent += chunk.length) {
+          if (!socket.write(chunk.subarray(0, size - sent))) {
+            await new Promise((resolve) => {
+              socket.once('drain', resolve)
+              socket.once('close', resolve)
+            })
           }
-          const started = Date.now()
-          while (!received.includes('"message":"Payload Too Large"}') && !closed && Date.now() - started < 3000) {
-            await new Promise((resolve) => setTimeout(resolve, 5))
-          }
-          socket.destroy()
-          expect(received).toMatch(/^HTTP\/1\.1 413 /)
         }
-      }, 30_000)
-    }
+        const started = Date.now()
+        while (!received.includes('"message":"Payload Too Large"}') && !closed && Date.now() - started < 3000) {
+          await new Promise((resolve) => setTimeout(resolve, 5))
+        }
+        socket.destroy()
+        expect(received).toMatch(/^HTTP\/1\.1 413 /)
+      }
+    }, 30_000)
 
     it('should error chunked bodies past the cap with PayloadTooLargeError', async () => {
       const port = nextPort++
@@ -1063,49 +989,6 @@ describe('node-server', () => {
       expect(res.status).toBe(413)
     })
 
-    it('should reject oversized Content-Length in native mode', async () => {
-      const port = nextPort++
-      let handlerCalled = false
-      server = await serve({
-        port,
-        mode: 'native',
-        maxBodySize: 1000,
-        fetch: () => {
-          handlerCalled = true
-          return new Response('ok')
-        },
-      })
-
-      const res = await request(`http://localhost:${port}/upload`, {
-        method: 'POST',
-        body: 'x'.repeat(5000),
-        headers: { 'content-length': '5000' },
-      })
-      expect(res.status).toBe(413)
-      expect(handlerCalled).toBe(false)
-    })
-
-    it('should error chunked bodies past the cap in native mode', async () => {
-      const port = nextPort++
-      server = await serve({
-        port,
-        mode: 'native',
-        maxBodySize: 100,
-        fetch: async (req) => {
-          try {
-            await req.text()
-            return new Response('should not get here', { status: 500 })
-          } catch (e) {
-            return new Response((e as Error).name, { status: 413 })
-          }
-        },
-      })
-
-      const res = await chunkedRequest(`http://localhost:${port}/upload`, ['x'.repeat(250), 'x'.repeat(250)])
-      expect(res.status).toBe(413)
-      expect(res.body).toBe('PayloadTooLargeError')
-    })
-
     it('should keep the buffer fast path working with the option set', async () => {
       const port = nextPort++
       server = await serve({
@@ -1133,26 +1016,10 @@ describe('node-server', () => {
   describe('connection info', () => {
     const loopbacks = ['127.0.0.1', '::1', '::ffff:127.0.0.1']
 
-    it('should expose _conn on the request proxy (optimized mode)', async () => {
+    it('should expose _conn on the request proxy', async () => {
       const port = nextPort++
       server = await serve({
         port,
-        fetch: (req) => new Response(JSON.stringify((req as any)._conn)),
-      })
-
-      const res = await request(`http://localhost:${port}/`)
-      expect(res.status).toBe(200)
-      const conn = JSON.parse(res.body)
-      expect(loopbacks).toContain(conn.remoteAddress)
-      expect(typeof conn.remotePort).toBe('number')
-      expect(['IPv4', 'IPv6']).toContain(conn.family)
-    })
-
-    it('should expose _conn on the request (native mode)', async () => {
-      const port = nextPort++
-      server = await serve({
-        port,
-        mode: 'native',
         fetch: (req) => new Response(JSON.stringify((req as any)._conn)),
       })
 

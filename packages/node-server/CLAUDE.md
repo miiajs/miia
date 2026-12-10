@@ -1,20 +1,16 @@
 # @miiajs/node-server - implementation notes
 
-## Optimized mode (default)
+## Request and response objects
 
 - Lazy Request proxy (`Object.create`, hot-path getters for method/url)
 - Lightweight Headers proxy (linear scan over pairs, no `new Headers()`)
 - Body buffering for small POST bodies (Content-Length ≤ `bufferThreshold`, default 100KB): `Promise<Uint8Array>` decoded straight into `text()` (core's `ctx.json()` reads through it; the adapter's own `json()` shortcut serves only direct `ctx.req.json()` calls), bypasses ReadableStream + `new Request()`. Large/chunked bodies fall back to streaming.
-- LightResponse cache (status/body/headers tuple, no real Response created for simple responses); `Symbol.hasInstance` on `LightResponse` makes `instanceof Response` true for a real `Response` too (`fetch()`, `clone()`), which has no tuple and goes out through the uncached path, as in native mode
+- LightResponse cache (status/body/headers tuple, no real Response created for simple responses); `Symbol.hasInstance` on `LightResponse` makes `instanceof Response` true for a real `Response` too (`fetch()`, `clone()`), which has no tuple and goes out through the uncached path
 - Sync listener: a `Response` that `fetch` returns synchronously is written without a Promise - core returns one for a 404 or a matched route with no global middleware, no route pipeline (guards, middleware, schemas) and a synchronous handler
-
-## Native mode
-
-Native mode (`mode: 'native'`) builds a real `Request` per request: the URL from the request target and a `Host` that is `host[:port]` / `[IPv6]:port` (`PLAIN_HOST`; anything else gives `localhost`, an empty one the listen address), so the Host can never move the path the way `Host: x/admin` would. A request `new Request()` refuses is answered by the adapter without reaching the app - `TRACE`/`TRACK`/`CONNECT` (forbidden by fetch, handed to the app by Bun, Deno and optimized mode) get 501, anything else (a method that is not a token) 400. On node-server only `TRACE` gets that far: Node's parser answers `TRACK` with 400 itself and hands `CONNECT` to the server's `connect` event, so neither reaches the adapter.
 
 ## `close()` and a request body left unread
 
-node-server's `close()` is `server.close()` of `node:http` as it is. A response written over a request body still unread - its early 413 (declared Content-Length over the adapter ceiling), a guard's 401, core's 413, the in-stream cap's 413 (`limitStream()` cancels the source), a handler that never reads - keeps the connection, with no `Connection: close` (a close with upload bytes unread resets the connection, and the reset loses the response to a client still uploading; a client that sent `Connection: close` itself still gets the close). The rest is drained once the response is done (`drainIncoming`: at the response's `'close'` in both modes, right after `send413()` for the early 413; 500 ms / 64 MB, then destroy). It first takes the body over from a stream of ours still on it (`releaseBody`: listener off, the stream errored with an `AbortError`), so an echo that streams the body back gets all of it. A body still draining at `close()` holds it like any busy connection - until `keepAliveTimeout` + 1 s once the body got through and the connection went idle (native `close()`, by choice), or until the destroy.
+node-server's `close()` is `server.close()` of `node:http` as it is. A response written over a request body still unread - its early 413 (declared Content-Length over the adapter ceiling), a guard's 401, core's 413, the in-stream cap's 413 (`limitStream()` cancels the source), a handler that never reads - keeps the connection, with no `Connection: close` (a close with upload bytes unread resets the connection, and the reset loses the response to a client still uploading; a client that sent `Connection: close` itself still gets the close). The rest is drained once the response is done (`drainIncoming`: at the response's `'close'`, right after `send413()` for the early 413; 500 ms / 64 MB, then destroy). It first takes the body over from a stream of ours still on it (`releaseBody`: listener off, the stream errored with an `AbortError`), so an echo that streams the body back gets all of it. A body still draining at `close()` holds it like any busy connection - until `keepAliveTimeout` + 1 s once the body got through and the connection went idle (native `close()`, by choice), or until the destroy.
 
 On Node 20 and 22 `node:http` drops the keep-alive timer when body bytes arrive after the response (`resetSocketTimeout()` on every parser execute) and never sets it again, so at the drained body's `'end'` `keepAliveAfterDrain()` sets one of the same length (`socket.server.keepAliveTimeout` + 1 s, unref'd). It is set only when Node's own is not armed (`!socket.timeout`; Node 26 and Bun's node:http keep theirs) and no response is pending (`'_httpMessage' in socket` and `null`), and it destroys the socket only if nothing came in since (`bytesRead` unchanged, `_httpMessage` still `null`), so a next request, even one slower than the window, keeps the connection - nothing per request; socket behaviour like this is tested on Node (`bun run test:node-server`, `*.node.test.ts`), not under Bun's node:http.
 
@@ -28,4 +24,4 @@ node-server owns the framing: `Transfer-Encoding` is skipped while the headers a
 
 ## Body limit
 
-How core narrows the `_bodyLimit` slot per route, and how each mode applies it: Body size limits in `packages/core/CLAUDE.md`.
+How core narrows the `_bodyLimit` slot per route, and how the adapter applies it: Body size limits in `packages/core/CLAUDE.md`.

@@ -9,9 +9,9 @@ import { gzipSync } from 'node:zlib'
 import { Miia } from '@miiajs/core'
 import { type ServerHandle, serve } from '../dist/index.js'
 
-// Runs on Node (`bun run test:node-server`): in optimized mode `Response` is the adapter's LightResponse while a server
-// is up, so what `fetch()` and `clone()` return is a response of the platform's class. The upstream is a node:http
-// server; one it never stops writing to shows whether the body of a passed-on `fetch()` is cancelled.
+// Runs on Node (`bun run test:node-server`): `Response` is the adapter's LightResponse while a server is up, so what
+// `fetch()` and `clone()` return is a response of the platform's class. The upstream is a node:http server; one it
+// never stops writing to shows whether the body of a passed-on `fetch()` is cancelled.
 
 // The platform's class, before any serve() replaces the global
 const Real = globalThis.Response
@@ -100,7 +100,7 @@ async function startApp(setup: (app: Miia) => void): Promise<{ port: number; err
       errors.push(`${message}: ${trace}`)
     },
   }
-  await app.listen(port, '127.0.0.1', (options) => serve({ ...options, mode: 'optimized', logger }))
+  await app.listen(port, '127.0.0.1', (options) => serve({ ...options, logger }))
   apps.add(app)
   return { port, errors }
 }
@@ -157,7 +157,7 @@ function isComplete(received: string): boolean {
   return false
 }
 
-describe('optimized mode: a response of the platform class returned through core', () => {
+describe('a response of the platform class returned through core', () => {
   it('fetch(): the upstream status, headers, both Set-Cookie lines and body', async () => {
     const upstream = await startUpstream()
     const { port } = await startApp((app) => app.addRoute('GET', '/proxy', () => fetch(`${upstream.url}/plain`)))
@@ -238,7 +238,7 @@ describe('optimized mode: a response of the platform class returned through core
   })
 })
 
-describe('optimized mode: instanceof Response', () => {
+describe('instanceof Response', () => {
   it('holds for the platform responses and the adapter ones, not for anything else, until close()', async () => {
     const port = await freePort()
     const handle = await serve({ port, hostname: '127.0.0.1', fetch: () => new Response('served') })
@@ -283,7 +283,7 @@ describe('optimized mode: instanceof Response', () => {
   })
 })
 
-describe('optimized mode: Response.json() and a null body as the platform has them', () => {
+describe('Response.json() and a null body as the platform has them', () => {
   it('Response.json() keeps a Content-Type the caller set, and it goes out with it', async () => {
     const port = await freePort()
     const handle = await serve({

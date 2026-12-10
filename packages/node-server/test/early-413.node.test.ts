@@ -28,9 +28,9 @@ function freePort(): Promise<number> {
   })
 }
 
-async function start(mode: 'optimized' | 'native'): Promise<{ handle: ServerHandle; port: number }> {
+async function start(): Promise<{ handle: ServerHandle; port: number }> {
   const port = await freePort()
-  const handle = await serve({ port, hostname: '127.0.0.1', mode, maxBodySize: 1000, fetch: () => new Response('ok') })
+  const handle = await serve({ port, hostname: '127.0.0.1', maxBodySize: 1000, fetch: () => new Response('ok') })
   handles.add(handle)
   return { handle, port }
 }
@@ -108,96 +108,94 @@ async function halfOpen(port: number, request: string): Promise<{ socket: net.So
   return { socket, received: conn.received }
 }
 
-for (const mode of ['optimized', 'native'] as const) {
-  describe(`${mode} mode: a declared Content-Length over maxBodySize`, () => {
-    it('gets the 413 to a client uploading the body, every time', { timeout: 30000 }, async () => {
-      const { port } = await start(mode)
-      // Destroyed with the upload still unread, the connection was reset and the 413 lost about every other time
-      for (let attempt = 1; attempt <= 10; attempt++) {
-        assert.match(await upload(port), /^HTTP\/1\.1 413 /, `attempt ${attempt}: the 413 was lost`)
-      }
-    })
+describe('a declared Content-Length over maxBodySize', () => {
+  it('gets the 413 to a client uploading the body, every time', { timeout: 30000 }, async () => {
+    const { port } = await start()
+    // Destroyed with the upload still unread, the connection was reset and the 413 lost about every other time
+    for (let attempt = 1; attempt <= 10; attempt++) {
+      assert.match(await upload(port), /^HTTP\/1\.1 413 /, `attempt ${attempt}: the 413 was lost`)
+    }
+  })
 
-    it('gets the 413 to fetch() uploads, every time', { timeout: 30000 }, async () => {
-      const { port } = await start(mode)
-      const body = new Uint8Array(UPLOAD)
-      for (let attempt = 1; attempt <= 10; attempt++) {
-        const status = await fetch(`http://127.0.0.1:${port}/upload`, { method: 'POST', body }).then(
-          (res) => res.status,
-          (error: Error & { cause?: { code?: string } }) => error.cause?.code ?? error.message,
-        )
-        assert.equal(status, 413, `attempt ${attempt}`)
-      }
-    })
+  it('gets the 413 to fetch() uploads, every time', { timeout: 30000 }, async () => {
+    const { port } = await start()
+    const body = new Uint8Array(UPLOAD)
+    for (let attempt = 1; attempt <= 10; attempt++) {
+      const status = await fetch(`http://127.0.0.1:${port}/upload`, { method: 'POST', body }).then(
+        (res) => res.status,
+        (error: Error & { cause?: { code?: string } }) => error.cause?.code ?? error.message,
+      )
+      assert.equal(status, 413, `attempt ${attempt}`)
+    }
+  })
 
-    it('keeps the connection for the next request once the body is through', { timeout: 5000 }, async () => {
-      const { port } = await start(mode)
+  it('keeps the connection for the next request once the body is through', { timeout: 5000 }, async () => {
+    const { port } = await start()
+    const socket = net.connect(port, '127.0.0.1')
+    await once(socket, 'connect')
+    const conn = listen(socket)
+    try {
+      socket.write(head(5000) + 'a'.repeat(5000))
+      await conn.until(/"message":"Payload Too Large"\}/, 2000)
+      assert.match(conn.received(), /^HTTP\/1\.1 413 /)
+      assert.doesNotMatch(conn.received(), /\r\nconnection: close\r\n/i)
+      socket.write('GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n')
+      await conn.until(/HTTP\/1\.1 200 /, 2000)
+      assert.match(conn.received(), /HTTP\/1\.1 200 /, 'no answer to the next request')
+    } finally {
+      socket.destroy()
+    }
+  })
+
+  it('lets go of a client that sends no body after the drain', { timeout: 5000 }, async () => {
+    const { port } = await start()
+    const { socket } = await halfOpen(port, head(5_000_000))
+    let failed: Error | null = null
+    socket.on('error', (error) => {
+      failed = error
+    })
+    // A write meets a closed connection once the server has let it go, after its drain of 500 ms
+    for (let i = 0; i < 20 && !failed; i++) {
+      await sleep(100)
+      socket.write('x')
+    }
+    socket.destroy()
+    assert.ok(failed, 'the server still held the connection 2 s after the 413')
+  })
+
+  it('answers Expect: 100-continue with 100 Continue and then the 413', { timeout: 5000 }, async () => {
+    const { port } = await start()
+    const { socket, received } = await halfOpen(port, head(5_000_000, 'Expect: 100-continue\r\n'))
+    socket.destroy()
+    assert.match(received(), /^HTTP\/1\.1 100 Continue\r\n\r\nHTTP\/1\.1 413 /)
+  })
+
+  it('is not checked on GET and HEAD', { timeout: 5000 }, async () => {
+    const { port } = await start()
+    for (const method of ['GET', 'HEAD']) {
       const socket = net.connect(port, '127.0.0.1')
       await once(socket, 'connect')
       const conn = listen(socket)
       try {
-        socket.write(head(5000) + 'a'.repeat(5000))
-        await conn.until(/"message":"Payload Too Large"\}/, 2000)
-        assert.match(conn.received(), /^HTTP\/1\.1 413 /)
-        assert.doesNotMatch(conn.received(), /\r\nconnection: close\r\n/i)
-        socket.write('GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n')
-        await conn.until(/HTTP\/1\.1 200 /, 2000)
-        assert.match(conn.received(), /HTTP\/1\.1 200 /, 'no answer to the next request')
+        socket.write(`${method} /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5000\r\n\r\n`)
+        await conn.until(/^HTTP\/1\.1 \d{3} /, 2000)
+        assert.match(conn.received(), /^HTTP\/1\.1 200 /, method)
       } finally {
         socket.destroy()
       }
-    })
-
-    it('lets go of a client that sends no body after the drain', { timeout: 5000 }, async () => {
-      const { port } = await start(mode)
-      const { socket } = await halfOpen(port, head(5_000_000))
-      let failed: Error | null = null
-      socket.on('error', (error) => {
-        failed = error
-      })
-      // A write meets a closed connection once the server has let it go, after its drain of 500 ms
-      for (let i = 0; i < 20 && !failed; i++) {
-        await sleep(100)
-        socket.write('x')
-      }
-      socket.destroy()
-      assert.ok(failed, 'the server still held the connection 2 s after the 413')
-    })
-
-    it('answers Expect: 100-continue with 100 Continue and then the 413', { timeout: 5000 }, async () => {
-      const { port } = await start(mode)
-      const { socket, received } = await halfOpen(port, head(5_000_000, 'Expect: 100-continue\r\n'))
-      socket.destroy()
-      assert.match(received(), /^HTTP\/1\.1 100 Continue\r\n\r\nHTTP\/1\.1 413 /)
-    })
-
-    it('is not checked on GET and HEAD', { timeout: 5000 }, async () => {
-      const { port } = await start(mode)
-      for (const method of ['GET', 'HEAD']) {
-        const socket = net.connect(port, '127.0.0.1')
-        await once(socket, 'connect')
-        const conn = listen(socket)
-        try {
-          socket.write(`${method} /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5000\r\n\r\n`)
-          await conn.until(/^HTTP\/1\.1 \d{3} /, 2000)
-          assert.match(conn.received(), /^HTTP\/1\.1 200 /, method)
-        } finally {
-          socket.destroy()
-        }
-      }
-    })
-
-    it('close() waits for a connection draining a refused body no longer than the drain', {
-      timeout: 5000,
-    }, async () => {
-      const { handle, port } = await start(mode)
-      handles.delete(handle)
-      const { socket } = await halfOpen(port, head(5_000_000))
-      try {
-        await within(handle.close(), 1500, 'close() waited past the drain')
-      } finally {
-        socket.destroy()
-      }
-    })
+    }
   })
-}
+
+  it('close() waits for a connection draining a refused body no longer than the drain', {
+    timeout: 5000,
+  }, async () => {
+    const { handle, port } = await start()
+    handles.delete(handle)
+    const { socket } = await halfOpen(port, head(5_000_000))
+    try {
+      await within(handle.close(), 1500, 'close() waited past the drain')
+    } finally {
+      socket.destroy()
+    }
+  })
+})

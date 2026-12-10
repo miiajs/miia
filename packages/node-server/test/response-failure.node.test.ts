@@ -32,10 +32,7 @@ function freePort(): Promise<number> {
   })
 }
 
-type Mode = 'optimized' | 'native'
-
 async function start(
-  mode: Mode,
   fetch: ServeOptions['fetch'],
   options: Partial<ServeOptions> = {},
 ): Promise<{ port: number; errors: string[] }> {
@@ -46,7 +43,7 @@ async function start(
       errors.push(`${message}: ${trace}`)
     },
   }
-  const handle = await serve({ port, hostname: '127.0.0.1', mode, logger, fetch, ...options })
+  const handle = await serve({ port, hostname: '127.0.0.1', logger, fetch, ...options })
   handles.add(handle)
   return { port, errors }
 }
@@ -133,68 +130,39 @@ function failingAfterOneChunk(): ReadableStream<Uint8Array> {
   })
 }
 
-for (const mode of ['optimized', 'native'] as const) {
-  describe(`${mode} mode: a response the adapter cannot write`, () => {
-    const handlers: [string, ServeOptions['fetch']][] = [['an async handler', serving(() => unwritable())]]
-    // Native mode awaits whatever the handler returns, so only optimized mode has a path of its own for a sync one
-    if (mode === 'optimized') {
-      handlers.push([
-        'a sync handler',
-        (req) => (new URL(req.url).pathname === '/next' ? new Response('next') : unwritable()),
-      ])
-    }
+describe('a response the adapter cannot write', () => {
+  const handlers: [string, ServeOptions['fetch']][] = [
+    ['an async handler', serving(() => unwritable())],
+    ['a sync handler', (req) => (new URL(req.url).pathname === '/next' ? new Response('next') : unwritable())],
+  ]
 
-    for (const [name, handler] of handlers) {
-      it(`${name}, a header value node:http refuses: the connection closed without an answer, and the error logged`, {
-        timeout: 5000,
-      }, async () => {
-        const { port, errors } = await start(mode, handler)
-        const { socket, conn } = await get(port)
-        try {
-          assert.ok(await conn.closedWithin(1000), `the connection was held: ${conn.received().slice(0, 200)}`)
-          assert.equal(conn.received(), '')
-          assert.equal(errors.length, 1)
-          assert.match(errors[0], /Invalid character in header content/)
-        } finally {
-          socket.destroy()
-        }
-        await assertNextServed(port)
-      })
-    }
-
-    for (const status of [204, 304]) {
-      it(`the same on a ${status}: the connection closed at once without an answer`, {
-        timeout: 5000,
-      }, async () => {
-        const { port, errors } = await start(
-          mode,
-          serving(() => unwritable(status, null)),
-        )
-        const { socket, conn } = await get(port)
-        try {
-          // Well inside the keep-alive timeout (5 s): only a close by the server ends this response
-          assert.ok(await conn.closedWithin(1000), `the connection was held: ${conn.received().slice(0, 200)}`)
-          assert.equal(conn.received(), '')
-          assert.equal(errors.length, 1)
-        } finally {
-          socket.destroy()
-        }
-        await assertNextServed(port)
-      })
-    }
-
-    it('a POST whose body the handler never read: the connection closed without an answer', {
+  for (const [name, handler] of handlers) {
+    it(`${name}, a header value node:http refuses: the connection closed without an answer, and the error logged`, {
       timeout: 5000,
     }, async () => {
-      const { port, errors } = await start(
-        mode,
-        serving(() => unwritable()),
-      )
-      const { socket, conn } = await connect(port)
+      const { port, errors } = await start(handler)
+      const { socket, conn } = await get(port)
       try {
-        // Over the 100KB buffer threshold, so the body is a stream nobody reads; most of it is never sent
-        socket.write('POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 200000\r\n\r\nabc')
-        assert.ok(await conn.closedWithin(2000), `the connection was held: ${conn.received().slice(0, 200)}`)
+        assert.ok(await conn.closedWithin(1000), `the connection was held: ${conn.received().slice(0, 200)}`)
+        assert.equal(conn.received(), '')
+        assert.equal(errors.length, 1)
+        assert.match(errors[0], /Invalid character in header content/)
+      } finally {
+        socket.destroy()
+      }
+      await assertNextServed(port)
+    })
+  }
+
+  for (const status of [204, 304]) {
+    it(`the same on a ${status}: the connection closed at once without an answer`, {
+      timeout: 5000,
+    }, async () => {
+      const { port, errors } = await start(serving(() => unwritable(status, null)))
+      const { socket, conn } = await get(port)
+      try {
+        // Well inside the keep-alive timeout (5 s): only a close by the server ends this response
+        assert.ok(await conn.closedWithin(1000), `the connection was held: ${conn.received().slice(0, 200)}`)
         assert.equal(conn.received(), '')
         assert.equal(errors.length, 1)
       } finally {
@@ -202,81 +170,94 @@ for (const mode of ['optimized', 'native'] as const) {
       }
       await assertNextServed(port)
     })
+  }
 
-    it('a body stream that fails after its first chunk: cut off, not ended, and the connection closed', {
-      timeout: 5000,
-    }, async () => {
-      const { port, errors } = await start(
-        mode,
-        serving(() => new Response(failingAfterOneChunk())),
-      )
-      const { socket, conn } = await get(port)
-      try {
-        assert.ok(await conn.closedWithin(1000), `the connection was held: ${conn.received().slice(0, 200)}`)
-        const received = conn.received()
-        assert.match(received, /^HTTP\/1\.1 200 /)
-        assert.ok(received.includes('part'), received)
-        assert.ok(!received.endsWith('0\r\n\r\n'), 'the body went out as complete')
-        assert.equal(errors.length, 1)
-        assert.match(errors[0], /boom/)
-      } finally {
-        socket.destroy()
-      }
-      await assertNextServed(port)
-    })
-
-    it('a body stream that fails before its first chunk: the connection closed without a complete response', {
-      timeout: 5000,
-    }, async () => {
-      const { port, errors } = await start(
-        mode,
-        serving(
-          () =>
-            new Response(
-              new ReadableStream<Uint8Array>({
-                pull(controller) {
-                  controller.error(new Error('boom'))
-                },
-              }),
-            ),
-        ),
-      )
-      const { socket, conn } = await get(port)
-      try {
-        assert.ok(await conn.closedWithin(1000), `the connection was held: ${conn.received().slice(0, 200)}`)
-        assert.ok(!conn.received().endsWith('0\r\n\r\n'), 'the body went out as complete')
-        assert.equal(errors.length, 1)
-        assert.match(errors[0], /boom/)
-      } finally {
-        socket.destroy()
-      }
-      await assertNextServed(port)
-    })
-
-    it('a handler that rejects: a 500 that keeps the connection', { timeout: 5000 }, async () => {
-      const { port, errors } = await start(mode, async (req) => {
-        if (new URL(req.url).pathname === '/next') return new Response('next')
-        throw new Error('boom')
-      })
-      const { socket, conn } = await get(port)
-      try {
-        assert.ok(await conn.until(/Internal Server Error"}/, 2000), `no 500: ${conn.received().slice(0, 200)}`)
-        const head = headOf(conn.received())
-        assert.equal(head[0], 'http/1.1 500 internal server error')
-        assert.ok(!head.includes('connection: close'), head.join(' | '))
-        assert.equal(errors.length, 1)
-        socket.write('GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n')
-        assert.ok(await conn.until(/next/, 2000), 'no answer to the next request')
-      } finally {
-        socket.destroy()
-      }
-    })
+  it('a POST whose body the handler never read: the connection closed without an answer', {
+    timeout: 5000,
+  }, async () => {
+    const { port, errors } = await start(serving(() => unwritable()))
+    const { socket, conn } = await connect(port)
+    try {
+      // Over the 100KB buffer threshold, so the body is a stream nobody reads; most of it is never sent
+      socket.write('POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 200000\r\n\r\nabc')
+      assert.ok(await conn.closedWithin(2000), `the connection was held: ${conn.received().slice(0, 200)}`)
+      assert.equal(conn.received(), '')
+      assert.equal(errors.length, 1)
+    } finally {
+      socket.destroy()
+    }
+    await assertNextServed(port)
   })
-}
 
-describe('optimized mode: the status of a Response', () => {
+  it('a body stream that fails after its first chunk: cut off, not ended, and the connection closed', {
+    timeout: 5000,
+  }, async () => {
+    const { port, errors } = await start(serving(() => new Response(failingAfterOneChunk())))
+    const { socket, conn } = await get(port)
+    try {
+      assert.ok(await conn.closedWithin(1000), `the connection was held: ${conn.received().slice(0, 200)}`)
+      const received = conn.received()
+      assert.match(received, /^HTTP\/1\.1 200 /)
+      assert.ok(received.includes('part'), received)
+      assert.ok(!received.endsWith('0\r\n\r\n'), 'the body went out as complete')
+      assert.equal(errors.length, 1)
+      assert.match(errors[0], /boom/)
+    } finally {
+      socket.destroy()
+    }
+    await assertNextServed(port)
+  })
+
+  it('a body stream that fails before its first chunk: the connection closed without a complete response', {
+    timeout: 5000,
+  }, async () => {
+    const { port, errors } = await start(
+      serving(
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              pull(controller) {
+                controller.error(new Error('boom'))
+              },
+            }),
+          ),
+      ),
+    )
+    const { socket, conn } = await get(port)
+    try {
+      assert.ok(await conn.closedWithin(1000), `the connection was held: ${conn.received().slice(0, 200)}`)
+      assert.ok(!conn.received().endsWith('0\r\n\r\n'), 'the body went out as complete')
+      assert.equal(errors.length, 1)
+      assert.match(errors[0], /boom/)
+    } finally {
+      socket.destroy()
+    }
+    await assertNextServed(port)
+  })
+
+  it('a handler that rejects: a 500 that keeps the connection', { timeout: 5000 }, async () => {
+    const { port, errors } = await start(async (req) => {
+      if (new URL(req.url).pathname === '/next') return new Response('next')
+      throw new Error('boom')
+    })
+    const { socket, conn } = await get(port)
+    try {
+      assert.ok(await conn.until(/Internal Server Error"}/, 2000), `no 500: ${conn.received().slice(0, 200)}`)
+      const head = headOf(conn.received())
+      assert.equal(head[0], 'http/1.1 500 internal server error')
+      assert.ok(!head.includes('connection: close'), head.join(' | '))
+      assert.equal(errors.length, 1)
+      socket.write('GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n')
+      assert.ok(await conn.until(/next/, 2000), 'no answer to the next request')
+    } finally {
+      socket.destroy()
+    }
+  })
+})
+
+describe('the status of a Response', () => {
   it('is checked as a real Response checks it', async () => {
-    await start('optimized', () => new Response('ok'))
+    await start(() => new Response('ok'))
     assert.notEqual(globalThis.Response, NativeResponse, 'Response was not replaced')
     for (const status of [99, 1000, 'abc', '200 OK\r\nx-injected: 1']) {
       assert.throws(() => new Response('x', { status: status as never }), RangeError, String(status))
@@ -286,10 +267,7 @@ describe('optimized mode: the status of a Response', () => {
   })
 
   it('a handler that returns a status out of range is answered with a 500', { timeout: 5000 }, async () => {
-    const { port, errors } = await start(
-      'optimized',
-      serving(() => new Response('x', { status: 99 })),
-    )
+    const { port, errors } = await start(serving(() => new Response('x', { status: 99 })))
     const res = await fetch(`http://127.0.0.1:${port}/`)
     assert.equal(res.status, 500)
     assert.equal(await res.text(), BODY_500)
@@ -299,9 +277,9 @@ describe('optimized mode: the status of a Response', () => {
   })
 })
 
-describe('optimized mode: a body under 204, 205 or 304', () => {
+describe('a body under 204, 205 or 304', () => {
   it('is refused as a real Response refuses it', async () => {
-    await start('optimized', () => new Response('ok'))
+    await start(() => new Response('ok'))
     assert.notEqual(globalThis.Response, NativeResponse, 'Response was not replaced')
     for (const status of [204, 205, 304]) {
       for (const body of ['x', '', new Uint8Array([1]), new ReadableStream()]) {
@@ -314,10 +292,7 @@ describe('optimized mode: a body under 204, 205 or 304', () => {
   })
 
   it('a handler that returns one is answered with a 500', { timeout: 5000 }, async () => {
-    const { port, errors } = await start(
-      'optimized',
-      serving(() => new Response('x', { status: 204 })),
-    )
+    const { port, errors } = await start(serving(() => new Response('x', { status: 204 })))
     const res = await fetch(`http://127.0.0.1:${port}/`)
     assert.equal(res.status, 500)
     assert.equal(await res.text(), BODY_500)
@@ -327,34 +302,32 @@ describe('optimized mode: a body under 204, 205 or 304', () => {
   })
 })
 
-for (const mode of ['optimized', 'native'] as const) {
-  describe(`${mode} mode: a value returned under @Status(204)`, () => {
-    it('goes out as a 204 with no body, and the next request on the connection gets its own answer', {
-      timeout: 5000,
-    }, async () => {
-      const port = await freePort()
-      const app = new Miia({ logger: false, shutdownHooks: false })
-      // What @Status(204) does - Node's type stripping has no decorators
-      app.addRoute('GET', '/empty', (ctx) => {
-        ctx.res.status(204)
-        return { a: 1 }
-      })
-      app.addRoute('GET', '/next', () => ({ next: true }))
-      await app.listen(port, '127.0.0.1', (options) => serve({ ...options, mode }))
-      const { socket, conn } = await connect(port)
-      try {
-        socket.write('GET /empty HTTP/1.1\r\nHost: localhost\r\n\r\nGET /next HTTP/1.1\r\nHost: localhost\r\n\r\n')
-        assert.ok(await conn.until(/\{"next":true\}/, 2000), `no answer to the next request: ${conn.received()}`)
-        const received = conn.received()
-        const head = headOf(received)
-        assert.equal(head[0], 'http/1.1 204 no content')
-        assert.ok(!head.some((line) => line.startsWith('content-length:')), head.join(' | '))
-        // A body byte after the head would be read as the start of the next answer
-        assert.match(received.slice(received.indexOf('\r\n\r\n') + 4), /^HTTP\/1\.1 200 OK\r\n/)
-      } finally {
-        socket.destroy()
-        await app.destroy()
-      }
+describe('a value returned under @Status(204)', () => {
+  it('goes out as a 204 with no body, and the next request on the connection gets its own answer', {
+    timeout: 5000,
+  }, async () => {
+    const port = await freePort()
+    const app = new Miia({ logger: false, shutdownHooks: false })
+    // What @Status(204) does - Node's type stripping has no decorators
+    app.addRoute('GET', '/empty', (ctx) => {
+      ctx.res.status(204)
+      return { a: 1 }
     })
+    app.addRoute('GET', '/next', () => ({ next: true }))
+    await app.listen(port, '127.0.0.1', serve)
+    const { socket, conn } = await connect(port)
+    try {
+      socket.write('GET /empty HTTP/1.1\r\nHost: localhost\r\n\r\nGET /next HTTP/1.1\r\nHost: localhost\r\n\r\n')
+      assert.ok(await conn.until(/\{"next":true\}/, 2000), `no answer to the next request: ${conn.received()}`)
+      const received = conn.received()
+      const head = headOf(received)
+      assert.equal(head[0], 'http/1.1 204 no content')
+      assert.ok(!head.some((line) => line.startsWith('content-length:')), head.join(' | '))
+      // A body byte after the head would be read as the start of the next answer
+      assert.match(received.slice(received.indexOf('\r\n\r\n') + 4), /^HTTP\/1\.1 200 OK\r\n/)
+    } finally {
+      socket.destroy()
+      await app.destroy()
+    }
   })
-}
+})

@@ -37,79 +37,75 @@ function postChunked(port: number, path: string, body: string): Promise<{ status
   })
 }
 
-for (const mode of ['optimized', 'native'] as const) {
-  describe(`${mode} mode: a chunked body past the cap`, () => {
-    it('reaches a catching middleware as PayloadTooLargeException from ctx.text()', { timeout: 5000 }, async () => {
-      let observed: unknown
-      const app = new Miia({ logger: false, shutdownHooks: false, maxBodySize: 100 })
-      app.use(async (_ctx, next) => {
-        try {
-          await next()
-        } catch (error) {
-          observed = error
-          throw error
-        }
-      })
-      app.addRoute('POST', '/upload', (ctx) => ctx.text())
-      const port = await freePort()
-      await app.listen(port, '127.0.0.1', (options) => serve({ ...options, mode }))
+describe('a chunked body past the cap', () => {
+  it('reaches a catching middleware as PayloadTooLargeException from ctx.text()', { timeout: 5000 }, async () => {
+    let observed: unknown
+    const app = new Miia({ logger: false, shutdownHooks: false, maxBodySize: 100 })
+    app.use(async (_ctx, next) => {
       try {
-        const res = await postChunked(port, '/upload', 'x'.repeat(500))
-        assert.equal(res.status, 413)
-        assert.ok(observed instanceof PayloadTooLargeException, `observed ${String(observed)}`)
-      } finally {
-        await app.destroy()
+        await next()
+      } catch (error) {
+        observed = error
+        throw error
       }
     })
-  })
-}
-
-for (const mode of ['optimized', 'native'] as const) {
-  describe(`${mode} mode: a chunked body against a route limit below the ceiling`, () => {
-    /** A route limited to 1000 bytes next to one that lifts the ceiling to 1 MiB. */
-    async function listen(maxBodySize: number | false) {
-      const app = new Miia({ logger: false, shutdownHooks: false, maxBodySize })
-      app.addRoute('POST', '/small', async (ctx) => ({ len: (await ctx.text()).length }), { bodyLimit: 1000 })
-      app.addRoute('POST', '/big', async (ctx) => ({ len: (await ctx.text()).length }), { bodyLimit: 1_048_576 })
-      const port = await freePort()
-      await app.listen(port, '127.0.0.1', (options) => serve({ ...options, mode }))
-      return { app, port }
+    app.addRoute('POST', '/upload', (ctx) => ctx.text())
+    const port = await freePort()
+    await app.listen(port, '127.0.0.1', serve)
+    try {
+      const res = await postChunked(port, '/upload', 'x'.repeat(500))
+      assert.equal(res.status, 413)
+      assert.ok(observed instanceof PayloadTooLargeException, `observed ${String(observed)}`)
+    } finally {
+      await app.destroy()
     }
-
-    it('answers 413 past the route limit', { timeout: 5000 }, async () => {
-      const { app, port } = await listen(1000)
-      try {
-        const over = await postChunked(port, '/small', 'x'.repeat(5000))
-        assert.equal(over.status, 413)
-        assert.equal(JSON.parse(over.body).message, 'Request body exceeded 1000 byte limit')
-        const big = await postChunked(port, '/big', 'x'.repeat(5000))
-        assert.equal(big.status, 200)
-        assert.deepEqual(JSON.parse(big.body), { len: 5000 })
-      } finally {
-        await app.destroy()
-      }
-    })
-
-    it('delivers a body under the route limit', { timeout: 5000 }, async () => {
-      const { app, port } = await listen(1000)
-      try {
-        const res = await postChunked(port, '/small', 'x'.repeat(900))
-        assert.equal(res.status, 200)
-        assert.deepEqual(JSON.parse(res.body), { len: 900 })
-      } finally {
-        await app.destroy()
-      }
-    })
-
-    it('holds a route limit when maxBodySize is false', { timeout: 5000 }, async () => {
-      const { app, port } = await listen(false)
-      try {
-        const res = await postChunked(port, '/small', 'x'.repeat(5000))
-        assert.equal(res.status, 413)
-        assert.equal(JSON.parse(res.body).message, 'Request body exceeded 1000 byte limit')
-      } finally {
-        await app.destroy()
-      }
-    })
   })
-}
+})
+
+describe('a chunked body against a route limit below the ceiling', () => {
+  /** A route limited to 1000 bytes next to one that lifts the ceiling to 1 MiB. */
+  async function listen(maxBodySize: number | false) {
+    const app = new Miia({ logger: false, shutdownHooks: false, maxBodySize })
+    app.addRoute('POST', '/small', async (ctx) => ({ len: (await ctx.text()).length }), { bodyLimit: 1000 })
+    app.addRoute('POST', '/big', async (ctx) => ({ len: (await ctx.text()).length }), { bodyLimit: 1_048_576 })
+    const port = await freePort()
+    await app.listen(port, '127.0.0.1', serve)
+    return { app, port }
+  }
+
+  it('answers 413 past the route limit', { timeout: 5000 }, async () => {
+    const { app, port } = await listen(1000)
+    try {
+      const over = await postChunked(port, '/small', 'x'.repeat(5000))
+      assert.equal(over.status, 413)
+      assert.equal(JSON.parse(over.body).message, 'Request body exceeded 1000 byte limit')
+      const big = await postChunked(port, '/big', 'x'.repeat(5000))
+      assert.equal(big.status, 200)
+      assert.deepEqual(JSON.parse(big.body), { len: 5000 })
+    } finally {
+      await app.destroy()
+    }
+  })
+
+  it('delivers a body under the route limit', { timeout: 5000 }, async () => {
+    const { app, port } = await listen(1000)
+    try {
+      const res = await postChunked(port, '/small', 'x'.repeat(900))
+      assert.equal(res.status, 200)
+      assert.deepEqual(JSON.parse(res.body), { len: 900 })
+    } finally {
+      await app.destroy()
+    }
+  })
+
+  it('holds a route limit when maxBodySize is false', { timeout: 5000 }, async () => {
+    const { app, port } = await listen(false)
+    try {
+      const res = await postChunked(port, '/small', 'x'.repeat(5000))
+      assert.equal(res.status, 413)
+      assert.equal(JSON.parse(res.body).message, 'Request body exceeded 1000 byte limit')
+    } finally {
+      await app.destroy()
+    }
+  })
+})

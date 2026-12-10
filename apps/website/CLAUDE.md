@@ -484,5 +484,4 @@ Known gaps and structural issues deferred from the status-rollout work. High-pri
 ### Medium / nice-to-have
 
 - **Split `04.drizzle.md`** into a base page (setup, schemas, basic queries) and an advanced page (type registry, migrations, multi-DB).
-- **Extract the optimized/native adapter description** shared by `node-server.md` and `uws-server.md` into a single page; link from both.
 - **Centralize the `HttpException` table** in `core-concepts/09.exceptions.md`; replace duplicates in controllers/guards/auth docs with links.

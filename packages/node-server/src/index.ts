@@ -31,8 +31,7 @@
  * - **Streamed** - a larger or chunked body goes through a lazily created
  *   GlobalRequest backed by `incomingBody()`; a chunked one is capped in-stream
  *   at `_bodyLimit` (the adapter ceiling, narrowed by @miiajs/core to the route's
- *   own limit before the body is first read). In native mode the real Request
- *   carries the same slot, read as the body arrives.
+ *   own limit before the body is first read).
  * - **Early 413** - a declared Content-Length over `maxBodySize` is answered
  *   before the handler runs, and the body is drained.
  * - Body can only be consumed once (Web API spec).
@@ -44,28 +43,19 @@
  * - **Body drain** - for a request with a body, the close listener is
  *   registered eagerly to drain what is left of the body once the response is
  *   done (500ms timeout, 64MB limit), so a response written before the body is
- *   read keeps the connection. Native mode does the same.
+ *   read keeps the connection.
  * - **GET/HEAD** - no close listener overhead (lazy via `_ensureCloseListener`).
  *
  * ## Global Override
  *
- * `serve()` in optimized mode replaces `globalThis.Response` with
- * LightResponse; `close()` restores the original. LightResponse has the real
- * class in its prototype chain (`Object.setPrototypeOf`), and its
- * `Symbol.hasInstance` takes a real Response too - what `fetch()` and `clone()`
- * return - so `instanceof Response` holds for both kinds. A real one has no
- * cached tuple and goes out through `sendFullResponse()`, as in native mode.
+ * `serve()` replaces `globalThis.Response` with LightResponse; `close()`
+ * restores the original. LightResponse has the real class in its prototype
+ * chain (`Object.setPrototypeOf`), and its `Symbol.hasInstance` takes a real
+ * Response too - what `fetch()` and `clone()` return - so `instanceof Response`
+ * holds for both kinds. A real one has no cached tuple and goes out through
+ * `sendFullResponse()`.
  *
- * ## Native Mode
- *
- * `serve({ mode: 'native' })` disables all optimizations - uses real
- * `new Request()` / `new Response()`, no global overrides, no proxies.
- * Slower but fully spec-compliant: every Response is the platform's own
- * object, and several frameworks can share the process. A request
- * `new Request()` refuses is answered by the adapter: `TRACE` with 501,
- * anything else with 400.
- *
- * ## Known Limitations (optimized mode)
+ * ## Known Limitations
  *
  * - `clone()` returns a GlobalResponse, not LightResponse - `instanceof
  *   Response` holds for it, its `constructor` is not the global `Response`.
@@ -162,13 +152,6 @@ function toRequest(url: string, target: string, init: RequestInit): Request {
     return new GlobalRequest(`http://localhost${target}`, init)
   }
 }
-
-/**
- * The Host native mode builds the URL on: host[:port] or [IPv6]:port. A path, a query, a fragment, userinfo or a
- * backslash in it would move the request off its own path (`Host: x/admin` turns `GET /public` into
- * `/admin/public`), so such a Host gives way to `localhost`.
- */
-const PLAIN_HOST = /^(?:[\w.~!$&'()*+,;=%-]+|\[[\w:.%]+\])(?::\d*)?$/
 
 const requestProto: Record<string | symbol, any> = {
   get method() {
@@ -761,20 +744,6 @@ async function sendFullResponse(nodeRes: ServerResponse, response: Response): Pr
   }
 }
 
-/**
- * The answer to a request native mode cannot build a `Request` for: a method fetch refuses (`TRACE` - Node's parser
- * itself answers `TRACK` and leaves `CONNECT` to the server's `connect` event), which Bun and Deno hand to the app,
- * gets a 501 - the request is valid, this mode cannot carry it; anything else a 400.
- */
-function sendRefusal(nodeRes: ServerResponse, method: string): void {
-  if (nodeRes.headersSent || nodeRes.closed) return
-  const status = method === 'CONNECT' || method === 'TRACE' || method === 'TRACK' ? 501 : 400
-  const error = status === 501 ? 'Not Implemented' : 'Bad Request'
-  const body = JSON.stringify({ statusCode: status, error, message: error })
-  nodeRes.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) })
-  nodeRes.end(body)
-}
-
 function sendError(nodeRes: ServerResponse, error: unknown, logger: LoggerLike, failedWrite = false): void {
   if (nodeRes.closed || nodeRes.destroyed) return
   logger.error('Unhandled error', error instanceof Error ? (error.stack ?? error.message) : String(error), 'NodeServer')
@@ -989,8 +958,6 @@ export interface ServeOptions {
   fetch: (req: Request) => Response | Promise<Response>
   port?: number
   hostname?: string
-  /** @default 'optimized' */
-  mode?: 'optimized' | 'native'
   /** Bodies with Content-Length <= threshold are buffered as Promise<Uint8Array> for fast path.
    *  Larger or without Content-Length → a stream of the request. @default 102400 (100KB) */
   bufferThreshold?: number
@@ -1013,30 +980,20 @@ export function serve(options: ServeOptions): Promise<ServerHandle> {
     fetch: handler,
     port = 3000,
     hostname = '0.0.0.0',
-    mode = 'optimized',
     bufferThreshold = DEFAULT_BUFFER_THRESHOLD,
     maxBodySize = DEFAULT_MAX_BODY_SIZE,
     logger = console,
   } = options
-  const native = mode === 'native'
 
-  if (!native) {
-    Object.defineProperty(globalThis, 'Response', { value: LightResponse, configurable: true })
-  }
+  Object.defineProperty(globalThis, 'Response', { value: LightResponse, configurable: true })
 
   return new Promise((resolve) => {
-    const httpServer = createServer(
-      native
-        ? createNativeListener(handler, port, hostname, logger, maxBodySize)
-        : createOptimizedListener(handler, port, hostname, bufferThreshold, logger, maxBodySize),
-    )
+    const httpServer = createServer(createListener(handler, port, hostname, bufferThreshold, logger, maxBodySize))
 
     httpServer.listen(port, hostname, () => {
       resolve({
         close(): Promise<void> {
-          if (!native) {
-            Object.defineProperty(globalThis, 'Response', { value: GlobalResponse, configurable: true })
-          }
+          Object.defineProperty(globalThis, 'Response', { value: GlobalResponse, configurable: true })
           return new Promise((res, rej) => {
             httpServer.close((err) => (err ? rej(err) : res()))
           })
@@ -1046,11 +1003,11 @@ export function serve(options: ServeOptions): Promise<ServerHandle> {
   })
 }
 
-// ─── Optimized Listener (default) ────────────────────────────
+// ─── Listener ────────────────────────────────────────────────
 //
 // Lazy Request proxy, cached LightResponse, sync fast path.
 
-function createOptimizedListener(
+function createListener(
   handler: (req: Request) => Response | Promise<Response>,
   port: number,
   hostname: string,
@@ -1165,93 +1122,4 @@ function createOptimizedListener(
       sendError(nodeRes, error, logger)
     }
   }
-}
-
-// ─── Native Listener ─────────────────────────────────────────
-//
-// Standard Web API Request/Response. No global overrides, no proxies.
-// Every Response is the platform's own object.
-
-function createNativeListener(
-  handler: (req: Request) => Response | Promise<Response>,
-  port: number,
-  hostname: string,
-  logger: LoggerLike,
-  maxBodySize: number | false,
-) {
-  return async (nodeReq: IncomingMessage, nodeRes: ServerResponse) => {
-    let writing = false
-    try {
-      const method = (nodeReq.method ?? 'GET').toUpperCase()
-      const hasBody = method !== 'GET' && method !== 'HEAD'
-      if (maxBodySize !== false && hasBody) {
-        const clHeader = nodeReq.headers['content-length']
-        if (clHeader != null && +clHeader > maxBodySize) {
-          send413(nodeRes)
-          drainIncoming(nodeReq)
-          return
-        }
-      }
-      if (hasBody) nodeRes.once('close', () => drainIncoming(nodeReq))
-      let request: Request
-      try {
-        request = toWebRequest(nodeReq, port, hostname, maxBodySize)
-      } catch {
-        sendRefusal(nodeRes, method)
-        return
-      }
-      const response = await handler(request)
-      writing = true
-      await sendFullResponse(nodeRes, response)
-    } catch (error) {
-      sendError(nodeRes, error, logger, writing)
-    }
-  }
-}
-
-function toWebRequest(nodeReq: IncomingMessage, port: number, hostname: string, maxBodySize: number | false): Request {
-  const header = nodeReq.headers.host
-  const host = !header ? `${hostname}:${port}` : PLAIN_HOST.test(header) ? header : 'localhost'
-  const target = nodeReq.url ?? '/'
-
-  const headers = new Headers()
-  for (const [key, value] of Object.entries(nodeReq.headers)) {
-    if (value === undefined) continue
-    if (Array.isArray(value)) {
-      for (const v of value) headers.append(key, v)
-    } else {
-      headers.set(key, value)
-    }
-  }
-
-  const method = (nodeReq.method ?? 'GET').toUpperCase()
-  const hasBody = method !== 'GET' && method !== 'HEAD'
-  const cl = nodeReq.headers['content-length']
-  // As @miiajs/core reads it: a malformed Content-Length is no length
-  const unframed = hasBody && !((cl === undefined ? Number.NaN : +cl) >= 0)
-
-  let body = hasBody ? (incomingBody(nodeReq) as any) : undefined
-  // A chunked body is capped in-stream at the request's `_bodyLimit` (null for no cap): the ceiling to start with,
-  // narrowed by @miiajs/core to the matched route's own limit. Oversized declared lengths were already rejected in
-  // the listener. The slot is there without a ceiling too, so core never wraps the body in a counter of its own.
-  let request: (Request & { _bodyLimit?: number | null }) | undefined
-  if (unframed) body = limitStream(body, () => request?._bodyLimit ?? null)
-
-  request = toRequest(`http://${host}${target}`, target, {
-    method,
-    headers,
-    body,
-    // @ts-expect-error - duplex is required for streaming bodies in Node 20+
-    duplex: hasBody ? 'half' : undefined,
-  })
-  if (unframed) request._bodyLimit = maxBodySize === false ? null : maxBodySize
-
-  const socket = nodeReq.socket
-  ;(request as any)._conn = {
-    remoteAddress: socket.remoteAddress,
-    remotePort: socket.remotePort,
-    family: socket.remoteFamily as 'IPv4' | 'IPv6' | undefined,
-  }
-
-  return request
 }

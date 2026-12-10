@@ -32,10 +32,8 @@ function freePort(): Promise<number> {
   })
 }
 
-type Mode = 'optimized' | 'native'
-
 /** Answers `/next` with `next` and anything else with `respond()`. */
-async function start(mode: Mode, respond: ServeOptions['fetch']): Promise<{ port: number; errors: string[] }> {
+async function start(respond: ServeOptions['fetch']): Promise<{ port: number; errors: string[] }> {
   const port = await freePort()
   const errors: string[] = []
   const logger = {
@@ -45,7 +43,7 @@ async function start(mode: Mode, respond: ServeOptions['fetch']): Promise<{ port
   }
   const fetch: ServeOptions['fetch'] = (req) =>
     new URL(req.url).pathname === '/next' ? new Response('next') : respond(req)
-  const handle = await serve({ port, hostname: '127.0.0.1', mode, logger, fetch })
+  const handle = await serve({ port, hostname: '127.0.0.1', logger, fetch })
   handles.add(handle)
   return { port, errors }
 }
@@ -293,7 +291,7 @@ function idle(chunks: string[]): { stream: ReadableStream<Uint8Array>; cancelled
   return { stream, cancelled: () => cancelled }
 }
 
-describe('optimized mode: an in-memory body and the Content-Length its headers declare', () => {
+describe('an in-memory body and the Content-Length its headers declare', () => {
   for (const [shapeName, shape] of shapes) {
     for (const body of ['0123456789', encoder.encode('0123456789')]) {
       const type = typeof body === 'string' ? 'a string' : 'a Uint8Array'
@@ -303,7 +301,6 @@ describe('optimized mode: an in-memory body and the Content-Length its headers d
       ]) {
         it(`${type} ${kind} than declared, ${shapeName}: goes out under its own length`, async () => {
           const { port, errors } = await start(
-            'optimized',
             () => new Response(body, { headers: shape({ 'content-length': declared, 'x-a': 'a' }) }),
           )
           const first = assertBothIntact(await exchange(port))
@@ -318,7 +315,6 @@ describe('optimized mode: an in-memory body and the Content-Length its headers d
   for (const [shapeName, shape] of shapes) {
     it(`a Transfer-Encoding header, ${shapeName}: not forwarded, the body goes out under its own length`, async () => {
       const { port } = await start(
-        'optimized',
         () => new Response('0123456789', { headers: shape({ 'transfer-encoding': 'chunked' }) }),
       )
       const first = assertBothIntact(await exchange(port))
@@ -329,270 +325,232 @@ describe('optimized mode: an in-memory body and the Content-Length its headers d
   }
 })
 
-describe('native mode: an in-memory body the declared Content-Length disagrees with', () => {
-  // A real Response holds it as a stream, so it is counted against the declared length like any streamed body
-  for (const [kind, declared] of [
-    ['longer', '4'],
-    ['shorter', '20'],
-  ]) {
-    it(`${kind} than declared: cut off, the connection closed and the mismatch logged`, async () => {
+describe('a response with a null body', () => {
+  for (const [shapeName, shape] of shapes) {
+    for (const coding of [false, true]) {
+      it(`without a declared length${coding ? ', with Transfer-Encoding' : ''}, ${shapeName}: framed, the connection kept`, async () => {
+        const headers: Record<string, string> = { location: '/x/' }
+        if (coding) headers['transfer-encoding'] = 'chunked'
+        const { port } = await start(() => new Response(null, { status: 301, headers: shape(headers) }))
+        const first = assertBothIntact(await exchange(port))
+        assert.equal(first.status, 301)
+        assert.equal(first.body, '')
+      })
+    }
+
+    for (const declared of ['0', '10', 'abc']) {
+      it(`a declared length of ${declared} on a 200, ${shapeName}: goes out as 0`, async () => {
+        const { port } = await start(() => new Response(null, { headers: shape({ 'content-length': declared }) }))
+        const first = assertBothIntact(await exchange(port))
+        assert.equal(first.status, 200)
+        assert.deepEqual(lengthsOf(first), ['0'])
+        assert.deepEqual(codingsOf(first), [])
+        assert.equal(first.body, '')
+      })
+    }
+
+    it(`a declared length on a 204, ${shapeName}: not forwarded`, async () => {
+      const { port } = await start(
+        () => new Response(null, { status: 204, headers: shape({ 'content-length': '10' }) }),
+      )
+      const first = assertBothIntact(await exchange(port))
+      assert.equal(first.status, 204)
+      assert.deepEqual(lengthsOf(first), [])
+    })
+
+    it(`a declared length on a 304, ${shapeName}: goes out as set`, async () => {
+      const { port } = await start(
+        () => new Response(null, { status: 304, headers: shape({ 'content-length': '10' }) }),
+      )
+      const first = assertBothIntact(await exchange(port))
+      assert.equal(first.status, 304)
+      assert.deepEqual(lengthsOf(first), ['10'])
+    })
+
+    it(`a declared length on a HEAD answer, ${shapeName}: goes out as set`, async () => {
+      const { port } = await start(() => new Response(null, { headers: shape({ 'content-length': '10' }) }))
+      const first = assertBothIntact(await exchange(port, 'HEAD'))
+      assert.deepEqual(lengthsOf(first), ['10'])
+    })
+
+    it(`a malformed declared length on a HEAD answer and a 304, ${shapeName}: not forwarded`, async () => {
+      const { port } = await start((req) =>
+        req.method === 'HEAD'
+          ? new Response(null, { headers: shape({ 'content-length': '1e3' }) })
+          : new Response(null, { status: 304, headers: shape({ 'content-length': '-1' }) }),
+      )
+      assert.deepEqual(lengthsOf(assertBothIntact(await exchange(port, 'HEAD'))), [])
+      assert.deepEqual(lengthsOf(assertBothIntact(await exchange(port))), [])
+    })
+  }
+
+  it('Response.redirect(): framed, the connection kept', async () => {
+    const { port } = await start(() => Response.redirect('http://localhost/elsewhere', 302))
+    const first = assertBothIntact(await exchange(port))
+    assert.equal(first.status, 302)
+    assert.equal(first.body, '')
+  })
+})
+
+describe('an in-memory body on a HEAD answer', () => {
+  for (const [shapeName, shape] of shapes) {
+    it(`with a declared length, ${shapeName}: the declared length goes out as set`, async () => {
+      const { port } = await start(() => new Response('0123456789', { headers: shape({ 'content-length': '100' }) }))
+      const first = assertBothIntact(await exchange(port, 'HEAD'))
+      assert.deepEqual(lengthsOf(first), ['100'])
+    })
+  }
+})
+
+describe('a streamed body under a declared Content-Length', () => {
+  it('longer, the chunk that completes it followed by more: whole, then the connection closed, the source cancelled', async () => {
+    const source = endless(['0123', '4567'], 20)
+    const { port, errors } = await start(() => new Response(source.stream, { headers: { 'content-length': '4' } }))
+    const result = await exchange(port)
+    assert.ok(result.closed, `the connection was held: ${show(result)}`)
+    assert.equal(result.answers.length, 1, show(result))
+    assert.ok(result.answers[0].complete, 'the first answer is not complete')
+    assert.equal(result.answers[0].body, '0123')
+    assert.equal(result.rest, '')
+    assert.ok(await waitFor(source.cancelled, 1000), 'the source was not cancelled')
+    assert.equal(errors.length, 1, errors.join('\n'))
+    assert.match(errors[0], /ERR_HTTP_CONTENT_LENGTH_MISMATCH/)
+  })
+
+  it('longer, a chunk that runs past it: cut off at the chunks before, the source cancelled', async () => {
+    const source = endless(['0123', '4567'], 20)
+    const { port, errors } = await start(() => new Response(source.stream, { headers: { 'content-length': '6' } }))
+    const result = await exchange(port)
+    assertCutOff(result)
+    assert.equal(result.answers[0]?.body, '0123')
+    assert.ok(await waitFor(source.cancelled, 1000), 'the source was not cancelled')
+    assert.equal(errors.length, 1, errors.join('\n'))
+    assert.match(errors[0], /ERR_HTTP_CONTENT_LENGTH_MISMATCH/)
+  })
+
+  for (const [name, chunks] of [
+    ['shorter', ['0123']],
+    ['empty', []],
+  ] as const) {
+    it(`${name}: the connection closed without a complete answer, and the mismatch logged`, async () => {
       const { port, errors } = await start(
-        'native',
-        () => new Response('0123456789', { headers: new Headers({ 'content-length': declared }) }),
+        () => new Response(closed([...chunks]), { headers: { 'content-length': '10' } }),
       )
       assertCutOff(await exchange(port))
       assert.equal(errors.length, 1, errors.join('\n'))
       assert.match(errors[0], /ERR_HTTP_CONTENT_LENGTH_MISMATCH/)
     })
   }
+
+  for (const [name, chunks, declared, expected] of [
+    ['one chunk', ['0123456789'], '10', '0123456789'],
+    ['several chunks', ['012', '345', '6789'], '10', '0123456789'],
+    ['an empty chunk after the last one', ['01234', '56789', new Uint8Array(0)], '10', '0123456789'],
+    ['an empty chunk between two', ['01234', new Uint8Array(0), '56789'], '10', '0123456789'],
+    ['no chunks, a length of 0', [], '0', ''],
+  ] as const) {
+    it(`exact, ${name}: whole, the connection kept`, async () => {
+      const { port, errors } = await start(
+        () => new Response(closed([...chunks]), { headers: { 'content-length': declared } }),
+      )
+      const first = assertBothIntact(await exchange(port))
+      assert.deepEqual(lengthsOf(first), [declared])
+      assert.equal(first.body, expected)
+      assert.deepEqual(errors, [])
+    })
+  }
+
+  it('exact, string chunks: counted in bytes, whole, the connection kept', async () => {
+    const { port, errors } = await start(() => {
+      const stream = new ReadableStream<string>({
+        start(controller) {
+          controller.enqueue('héllo')
+          controller.enqueue('wörld')
+          controller.close()
+        },
+      })
+      return new Response(stream, { headers: { 'content-length': '12' } })
+    })
+    const first = assertBothIntact(await exchange(port))
+    assert.deepEqual(lengthsOf(first), ['12'])
+    assert.equal(first.body, Buffer.from('héllowörld').toString('latin1'))
+    assert.deepEqual(errors, [])
+  })
+
+  for (const declared of ['abc', '-1', '1e3', 'twice']) {
+    it(`a malformed declared length (${declared}): not forwarded, the body goes out chunked`, async () => {
+      const { port } = await start(() => {
+        const headers = new Headers()
+        if (declared === 'twice') {
+          headers.append('content-length', '4')
+          headers.append('content-length', '4')
+        } else {
+          headers.set('content-length', declared)
+        }
+        return new Response(closed(['0123']), { headers })
+      })
+      const first = assertBothIntact(await exchange(port))
+      assert.deepEqual(lengthsOf(first), [])
+      assert.deepEqual(codingsOf(first), ['chunked'])
+      assert.equal(first.body, '0123')
+    })
+  }
+
+  it('Transfer-Encoding next to it: one framing, the declared length', async () => {
+    const { port } = await start(
+      () =>
+        new Response(closed(['0123456789']), {
+          headers: { 'transfer-encoding': 'chunked', 'content-length': '10' },
+        }),
+    )
+    const first = assertBothIntact(await exchange(port))
+    assert.deepEqual(lengthsOf(first), ['10'])
+    assert.deepEqual(codingsOf(first), [])
+    assert.equal(first.body, '0123456789')
+  })
 })
 
-for (const mode of ['optimized', 'native'] as const) {
-  describe(`${mode} mode: a response with a null body`, () => {
-    for (const [shapeName, shape] of shapes) {
-      for (const coding of [false, true]) {
-        it(`without a declared length${coding ? ', with Transfer-Encoding' : ''}, ${shapeName}: framed, the connection kept`, async () => {
-          const headers: Record<string, string> = { location: '/x/' }
-          if (coding) headers['transfer-encoding'] = 'chunked'
-          const { port } = await start(mode, () => new Response(null, { status: 301, headers: shape(headers) }))
-          const first = assertBothIntact(await exchange(port))
-          assert.equal(first.status, 301)
-          assert.equal(first.body, '')
-        })
-      }
-
-      for (const declared of ['0', '10', 'abc']) {
-        it(`a declared length of ${declared} on a 200, ${shapeName}: goes out as 0`, async () => {
-          const { port } = await start(
-            mode,
-            () => new Response(null, { headers: shape({ 'content-length': declared }) }),
-          )
-          const first = assertBothIntact(await exchange(port))
-          assert.equal(first.status, 200)
-          assert.deepEqual(lengthsOf(first), ['0'])
-          assert.deepEqual(codingsOf(first), [])
-          assert.equal(first.body, '')
-        })
-      }
-
-      it(`a declared length on a 204, ${shapeName}: not forwarded`, async () => {
-        const { port } = await start(
-          mode,
-          () => new Response(null, { status: 204, headers: shape({ 'content-length': '10' }) }),
-        )
-        const first = assertBothIntact(await exchange(port))
-        assert.equal(first.status, 204)
-        assert.deepEqual(lengthsOf(first), [])
-      })
-
-      it(`a declared length on a 304, ${shapeName}: goes out as set`, async () => {
-        const { port } = await start(
-          mode,
-          () => new Response(null, { status: 304, headers: shape({ 'content-length': '10' }) }),
-        )
-        const first = assertBothIntact(await exchange(port))
-        assert.equal(first.status, 304)
-        assert.deepEqual(lengthsOf(first), ['10'])
-      })
-
-      it(`a declared length on a HEAD answer, ${shapeName}: goes out as set`, async () => {
-        const { port } = await start(mode, () => new Response(null, { headers: shape({ 'content-length': '10' }) }))
-        const first = assertBothIntact(await exchange(port, 'HEAD'))
-        assert.deepEqual(lengthsOf(first), ['10'])
-      })
-
-      it(`a malformed declared length on a HEAD answer and a 304, ${shapeName}: not forwarded`, async () => {
-        const { port } = await start(mode, (req) =>
-          req.method === 'HEAD'
-            ? new Response(null, { headers: shape({ 'content-length': '1e3' }) })
-            : new Response(null, { status: 304, headers: shape({ 'content-length': '-1' }) }),
-        )
-        assert.deepEqual(lengthsOf(assertBothIntact(await exchange(port, 'HEAD'))), [])
-        assert.deepEqual(lengthsOf(assertBothIntact(await exchange(port))), [])
-      })
-    }
-
-    it('Response.redirect(): framed, the connection kept', async () => {
-      const { port } = await start(mode, () => Response.redirect('http://localhost/elsewhere', 302))
-      const first = assertBothIntact(await exchange(port))
-      assert.equal(first.status, 302)
-      assert.equal(first.body, '')
-    })
+describe('a streamed body with a Transfer-Encoding header', () => {
+  it('goes out chunked once', async () => {
+    const { port } = await start(
+      () => new Response(closed(['0123456789']), { headers: { 'transfer-encoding': 'chunked' } }),
+    )
+    const first = assertBothIntact(await exchange(port))
+    assert.deepEqual(codingsOf(first), ['chunked'])
+    assert.equal(first.body, '0123456789')
   })
+})
 
-  describe(`${mode} mode: an in-memory body on a HEAD answer`, () => {
-    for (const [shapeName, shape] of shapes) {
-      it(`with a declared length, ${shapeName}: the declared length goes out as set`, async () => {
-        const { port } = await start(
-          mode,
-          () => new Response('0123456789', { headers: shape({ 'content-length': '100' }) }),
-        )
-        const first = assertBothIntact(await exchange(port, 'HEAD'))
-        assert.deepEqual(lengthsOf(first), ['100'])
-      })
-    }
-  })
-
-  describe(`${mode} mode: a streamed body under a declared Content-Length`, () => {
-    it('longer, the chunk that completes it followed by more: whole, then the connection closed, the source cancelled', async () => {
-      const source = endless(['0123', '4567'], 20)
-      const { port, errors } = await start(
-        mode,
-        () => new Response(source.stream, { headers: { 'content-length': '4' } }),
-      )
-      const result = await exchange(port)
-      assert.ok(result.closed, `the connection was held: ${show(result)}`)
-      assert.equal(result.answers.length, 1, show(result))
-      assert.ok(result.answers[0].complete, 'the first answer is not complete')
-      assert.equal(result.answers[0].body, '0123')
-      assert.equal(result.rest, '')
-      assert.ok(await waitFor(source.cancelled, 1000), 'the source was not cancelled')
-      assert.equal(errors.length, 1, errors.join('\n'))
-      assert.match(errors[0], /ERR_HTTP_CONTENT_LENGTH_MISMATCH/)
-    })
-
-    it('longer, a chunk that runs past it: cut off at the chunks before, the source cancelled', async () => {
-      const source = endless(['0123', '4567'], 20)
-      const { port, errors } = await start(
-        mode,
-        () => new Response(source.stream, { headers: { 'content-length': '6' } }),
-      )
-      const result = await exchange(port)
-      assertCutOff(result)
-      assert.equal(result.answers[0]?.body, '0123')
-      assert.ok(await waitFor(source.cancelled, 1000), 'the source was not cancelled')
-      assert.equal(errors.length, 1, errors.join('\n'))
-      assert.match(errors[0], /ERR_HTTP_CONTENT_LENGTH_MISMATCH/)
-    })
-
-    for (const [name, chunks] of [
-      ['shorter', ['0123']],
-      ['empty', []],
-    ] as const) {
-      it(`${name}: the connection closed without a complete answer, and the mismatch logged`, async () => {
-        const { port, errors } = await start(
-          mode,
-          () => new Response(closed([...chunks]), { headers: { 'content-length': '10' } }),
-        )
-        assertCutOff(await exchange(port))
-        assert.equal(errors.length, 1, errors.join('\n'))
-        assert.match(errors[0], /ERR_HTTP_CONTENT_LENGTH_MISMATCH/)
-      })
-    }
-
-    for (const [name, chunks, declared, expected] of [
-      ['one chunk', ['0123456789'], '10', '0123456789'],
-      ['several chunks', ['012', '345', '6789'], '10', '0123456789'],
-      ['an empty chunk after the last one', ['01234', '56789', new Uint8Array(0)], '10', '0123456789'],
-      ['an empty chunk between two', ['01234', new Uint8Array(0), '56789'], '10', '0123456789'],
-      ['no chunks, a length of 0', [], '0', ''],
-    ] as const) {
-      it(`exact, ${name}: whole, the connection kept`, async () => {
-        const { port, errors } = await start(
-          mode,
-          () => new Response(closed([...chunks]), { headers: { 'content-length': declared } }),
-        )
-        const first = assertBothIntact(await exchange(port))
-        assert.deepEqual(lengthsOf(first), [declared])
-        assert.equal(first.body, expected)
+describe('a client gone from a streamed body under a declared Content-Length', () => {
+  for (const [name, chunks] of [
+    ['part of the body sent', ['01234']],
+    ['all of the body sent, the source still open', ['0123456789']],
+  ] as const) {
+    for (const queued of [false, true]) {
+      it(`${name}${queued ? ', queued behind an open response' : ''}: nothing logged, the sources cancelled`, {
+        timeout: 5000,
+      }, async () => {
+        const open = idle(['first'])
+        const counted = idle([...chunks])
+        let handled = 0
+        const { port, errors } = await start((req) => {
+          handled++
+          return new URL(req.url).pathname === '/first'
+            ? new Response(open.stream)
+            : new Response(counted.stream, { headers: { 'content-length': '10' } })
+        })
+        const socket = await connect(port)
+        const request = (path: string) => `GET ${path} HTTP/1.1\r\nHost: localhost\r\n\r\n`
+        socket.write(queued ? request('/first') + request('/counted') : request('/counted'))
+        assert.ok(await waitFor(() => handled === (queued ? 2 : 1), 2000), 'the requests were not handled')
+        // The response is under way
+        await sleep(50)
+        socket.destroy()
+        assert.ok(await waitFor(counted.cancelled, 1000), 'the source was not cancelled')
+        if (queued) assert.ok(await waitFor(open.cancelled, 1000), 'the open source was not cancelled')
+        await sleep(50)
         assert.deepEqual(errors, [])
       })
     }
-
-    it('exact, string chunks: counted in bytes, whole, the connection kept', async () => {
-      const { port, errors } = await start(mode, () => {
-        const stream = new ReadableStream<string>({
-          start(controller) {
-            controller.enqueue('héllo')
-            controller.enqueue('wörld')
-            controller.close()
-          },
-        })
-        return new Response(stream, { headers: { 'content-length': '12' } })
-      })
-      const first = assertBothIntact(await exchange(port))
-      assert.deepEqual(lengthsOf(first), ['12'])
-      assert.equal(first.body, Buffer.from('héllowörld').toString('latin1'))
-      assert.deepEqual(errors, [])
-    })
-
-    for (const declared of ['abc', '-1', '1e3', 'twice']) {
-      it(`a malformed declared length (${declared}): not forwarded, the body goes out chunked`, async () => {
-        const { port } = await start(mode, () => {
-          const headers = new Headers()
-          if (declared === 'twice') {
-            headers.append('content-length', '4')
-            headers.append('content-length', '4')
-          } else {
-            headers.set('content-length', declared)
-          }
-          return new Response(closed(['0123']), { headers })
-        })
-        const first = assertBothIntact(await exchange(port))
-        assert.deepEqual(lengthsOf(first), [])
-        assert.deepEqual(codingsOf(first), ['chunked'])
-        assert.equal(first.body, '0123')
-      })
-    }
-
-    it('Transfer-Encoding next to it: one framing, the declared length', async () => {
-      const { port } = await start(
-        mode,
-        () =>
-          new Response(closed(['0123456789']), {
-            headers: { 'transfer-encoding': 'chunked', 'content-length': '10' },
-          }),
-      )
-      const first = assertBothIntact(await exchange(port))
-      assert.deepEqual(lengthsOf(first), ['10'])
-      assert.deepEqual(codingsOf(first), [])
-      assert.equal(first.body, '0123456789')
-    })
-  })
-
-  describe(`${mode} mode: a streamed body with a Transfer-Encoding header`, () => {
-    it('goes out chunked once', async () => {
-      const { port } = await start(
-        mode,
-        () => new Response(closed(['0123456789']), { headers: { 'transfer-encoding': 'chunked' } }),
-      )
-      const first = assertBothIntact(await exchange(port))
-      assert.deepEqual(codingsOf(first), ['chunked'])
-      assert.equal(first.body, '0123456789')
-    })
-  })
-
-  describe(`${mode} mode: a client gone from a streamed body under a declared Content-Length`, () => {
-    for (const [name, chunks] of [
-      ['part of the body sent', ['01234']],
-      ['all of the body sent, the source still open', ['0123456789']],
-    ] as const) {
-      for (const queued of [false, true]) {
-        it(`${name}${queued ? ', queued behind an open response' : ''}: nothing logged, the sources cancelled`, {
-          timeout: 5000,
-        }, async () => {
-          const open = idle(['first'])
-          const counted = idle([...chunks])
-          let handled = 0
-          const { port, errors } = await start(mode, (req) => {
-            handled++
-            return new URL(req.url).pathname === '/first'
-              ? new Response(open.stream)
-              : new Response(counted.stream, { headers: { 'content-length': '10' } })
-          })
-          const socket = await connect(port)
-          const request = (path: string) => `GET ${path} HTTP/1.1\r\nHost: localhost\r\n\r\n`
-          socket.write(queued ? request('/first') + request('/counted') : request('/counted'))
-          assert.ok(await waitFor(() => handled === (queued ? 2 : 1), 2000), 'the requests were not handled')
-          // The response is under way
-          await sleep(50)
-          socket.destroy()
-          assert.ok(await waitFor(counted.cancelled, 1000), 'the source was not cancelled')
-          if (queued) assert.ok(await waitFor(open.cancelled, 1000), 'the open source was not cancelled')
-          await sleep(50)
-          assert.deepEqual(errors, [])
-        })
-      }
-    }
-  })
-}
+  }
+})
