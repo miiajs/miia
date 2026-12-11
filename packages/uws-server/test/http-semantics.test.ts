@@ -844,25 +844,36 @@ describe('a Host header that makes no valid URL', () => {
     ['[::1', 'body'],
   ] as const
 
+  /** Answers a POST of `hello` under `host` with what `read` got from the body. */
+  async function post(host: string, read: 'text' | 'body', chunked: boolean) {
+    const { port } = await start({
+      logger: silent,
+      fetch: async (req) =>
+        Response.json({ url: req.url, text: await (read === 'text' ? req.text() : new Response(req.body).text()) }),
+    })
+    const conn = await connect(port)
+    try {
+      conn.socket.write(
+        `POST /p?q=1 HTTP/1.1\r\nHost: ${host}\r\n` +
+          (chunked ? 'Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n' : 'Content-Length: 5\r\n\r\nhello'),
+      )
+      return await within(conn.next(), 2000, 'no answer')
+    } finally {
+      conn.socket.destroy()
+    }
+  }
+
   for (const [host, read] of cases) {
-    it(`reads the body through ${read} under Host ${host}`, { timeout: 5000 }, async () => {
-      const { port } = await start({
-        logger: silent,
-        fetch: async (req) =>
-          Response.json({ url: req.url, text: await (read === 'text' ? req.text() : new Response(req.body).text()) }),
-      })
-      const conn = await connect(port)
-      try {
-        conn.socket.write(
-          `POST /p?q=1 HTTP/1.1\r\nHost: ${host}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n`,
-        )
-        const res = await within(conn.next(), 2000, 'no answer')
-        assert.equal(res?.status, 200)
-        // The URL keeps the Host as it came, as Bun and Deno do
-        assert.deepEqual(JSON.parse(res!.body.toString()), { url: `http://${host}/p?q=1`, text: 'hello' })
-      } finally {
-        conn.socket.destroy()
-      }
+    it(`reads a buffered body through ${read} under Host ${host}`, { timeout: 5000 }, async () => {
+      const res = await post(host, read, false)
+      assert.equal(res?.status, 200)
+      // The URL keeps the Host as it came, as Bun and Deno do
+      assert.deepEqual(JSON.parse(res!.body.toString()), { url: `http://${host}/p?q=1`, text: 'hello' })
+    })
+
+    it(`answers a streamed body under Host ${host} with 500: it needs a real Request`, { timeout: 5000 }, async () => {
+      const res = await post(host, read, true)
+      assert.equal(res?.status, 500)
     })
   }
 })

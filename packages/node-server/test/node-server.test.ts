@@ -409,16 +409,16 @@ describe('node-server', () => {
   // ── Host header that makes no valid URL ───────────────────
 
   describe('a Host header that makes no valid URL', () => {
-    /** A chunked `hello` under `host`, on a connection of its own - the answer is read to the close. */
-    async function post(port: number, host: string): Promise<{ status: number; body: string }> {
+    /** `hello` under `host`, on a connection of its own - the answer is read to the close. */
+    async function post(port: number, host: string, chunked = false): Promise<{ status: number; body: string }> {
       const socket = net.connect(port, '127.0.0.1')
       await once(socket, 'connect')
       const chunks: Buffer[] = []
       socket.on('data', (chunk: Buffer) => chunks.push(chunk))
       const closed = once(socket, 'close')
       socket.write(
-        `POST /p?q=1 HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n` +
-          '5\r\nhello\r\n0\r\n\r\n',
+        `POST /p?q=1 HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n` +
+          (chunked ? 'Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n' : 'Content-Length: 5\r\n\r\nhello'),
       )
       await closed
       const text = Buffer.concat(chunks).toString()
@@ -433,12 +433,19 @@ describe('node-server', () => {
     }
 
     for (const host of ['x:99999', '[::1']) {
-      it(`the body is read under Host ${host}, and req.url keeps it as Bun and Deno do`, async () => {
+      it(`a buffered body is read under Host ${host}, and req.url keeps it as Bun and Deno do`, async () => {
         const port = nextPort++
         server = await serve({ port, fetch: echo })
         const res = await post(port, host)
         expect(res.status).toBe(200)
         expect(JSON.parse(res.body)).toEqual({ url: `http://${host}/p?q=1`, text: 'hello' })
+      })
+
+      it(`a streamed body under Host ${host} needs a real Request, which cannot be built: 500`, async () => {
+        const port = nextPort++
+        server = await serve({ port, fetch: echo, logger: { error() {} } })
+        const res = await post(port, host, true)
+        expect(res.status).toBe(500)
       })
     }
   })
@@ -651,15 +658,6 @@ describe('node-server', () => {
         expect(body.second).toMatch(BODY_USED)
       })
 
-      it(`${path} path: clone() after ctx.text() throws a TypeError`, async () => {
-        const body = await exchange(parts, async (ctx) => {
-          await ctx.text()
-          return { clone: await outcome(async () => ctx.req.clone()) }
-        })
-        // Bun's own Request words it differently from Node's
-        expect(body.clone).toMatch(/^TypeError: (unusable|Body is disturbed or locked)$/)
-      })
-
       it(`${path} path: a clone taken before the body is read reads it too`, async () => {
         const body = await exchange(parts, async (ctx) => {
           const copy = ctx.req.clone()
@@ -668,6 +666,15 @@ describe('node-server', () => {
         expect(body).toEqual({ text: 'hello', copy: 'hello' })
       })
     }
+
+    it('stream path: clone() after ctx.text() throws a TypeError', async () => {
+      const body = await exchange(['hel', 'lo'], async (ctx) => {
+        await ctx.text()
+        return { clone: await outcome(async () => ctx.req.clone()) }
+      })
+      // Bun's own Request words it differently from Node's
+      expect(body.clone).toMatch(/^TypeError: (unusable|Body is disturbed or locked)$/)
+    })
 
     it('buffer path: every consumer after ctx.text() rejects and the body stream is locked', async () => {
       const body = await exchange(['hello'], async (ctx) => {

@@ -60,6 +60,11 @@
  * - `clone()` returns a GlobalResponse, not LightResponse - `instanceof
  *   Response` holds for it, its `constructor` is not the global `Response`.
  * - `formData()` creates a real GlobalRequest (Content-Type boundary parsing).
+ * - The real GlobalRequest is built on `req.url` as it is: under a Host that
+ *   makes no URL (`x:99999`, `[::1`), a request that needs one (a streamed
+ *   body, `blob()`, `formData()`, `clone()`) ends in a 500.
+ * - `req.clone()` after a buffered body was read returns a request that
+ *   holds the body again, where a real Request throws.
  * - Multiple adapter instances: second `close()` restores GlobalResponse,
  *   which may break a still-running first adapter.
  */
@@ -133,24 +138,6 @@ function createHeadersProxy(pairs: [string, string][]): Headers {
 /** What Node's own Request rejects a second body consumer with. */
 function bodyUsedError(): TypeError {
   return new TypeError('Body is unusable: Body has already been read')
-}
-
-/** What Node's own Request throws from clone() once its body is used or locked. */
-function cloneError(): TypeError {
-  return new TypeError('unusable')
-}
-
-/**
- * A Host header that makes no valid URL (`x:99999`, `[::1`) would make `new Request()` throw, where Bun and Deno
- * serve the request: it is then built on `http://localhost` and its own path.
- */
-function toRequest(url: string, target: string, init: RequestInit): Request {
-  try {
-    return new GlobalRequest(url, init)
-  } catch (error) {
-    if (URL.canParse(url)) throw error
-    return new GlobalRequest(`http://localhost${target}`, init)
-  }
 }
 
 const requestProto: Record<string | symbol, any> = {
@@ -237,7 +224,7 @@ const requestProto: Record<string | symbol, any> = {
       if (this._abortController) {
         init.signal = this._abortController.signal
       }
-      this._real = toRequest(this.url, this._incoming.url || '/', init)
+      this._real = new GlobalRequest(this.url, init)
     }
     return this._real
   },
@@ -339,9 +326,6 @@ const requestProto: Record<string | symbol, any> = {
     return this._getReal().formData() // needs Content-Type boundary parsing
   },
   clone() {
-    // Buffer path: once a consumer or a read of `body` took the body, a Request built from the buffer would hand it
-    // out again
-    if (this._bodyPromise && (this._bodyUsed || this._bodyStream?.locked)) throw cloneError()
     return this._getReal().clone()
   },
 

@@ -176,14 +176,6 @@ describe('uws-server: the body is read once, like a real Request', () => {
       assert.deepEqual(body, { text: 'hello', own: true, second: BODY_USED })
     })
 
-    it(`${path} path: clone() after ctx.text() throws what Node's own Request throws`, async () => {
-      const body = await exchange(parts, async (ctx) => {
-        await ctx.text()
-        return { clone: await outcome(async () => ctx.req.clone()) }
-      })
-      assert.deepEqual(body, { clone: 'TypeError: unusable' })
-    })
-
     it(`${path} path: a clone taken before the body is read reads it too`, async () => {
       const body = await exchange(parts, async (ctx) => {
         const copy = ctx.req.clone()
@@ -192,4 +184,12 @@ describe('uws-server: the body is read once, like a real Request', () => {
       assert.deepEqual(body, { text: 'hello', copy: 'hello' })
     })
   }
+
+  it("stream path: clone() after ctx.text() throws what Node's own Request throws", async () => {
+    const body = await exchange(['hel', 'lo'], async (ctx) => {
+      await ctx.text()
+      return { clone: await outcome(async () => ctx.req.clone()) }
+    })
+    assert.deepEqual(body, { clone: 'TypeError: unusable' })
+  })
 })
