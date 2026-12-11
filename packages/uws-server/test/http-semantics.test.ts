@@ -201,436 +201,405 @@ function streamOf(...parts: string[]): ReadableStream<Uint8Array> {
   })
 }
 
-const MODES = ['optimized', 'native'] as const
-
 describe('response framing', () => {
-  for (const mode of MODES) {
-    describe(`${mode} mode`, () => {
-      it('sends one Content-Length for a fixed body that declares its own', { timeout: 5000 }, async () => {
-        const { port } = await start({
-          mode,
-          fetch: () => new Response('abc', { headers: { 'content-length': '3', 'x-kept': 'yes' } }),
-        })
+  it('sends one Content-Length for a fixed body that declares its own', { timeout: 5000 }, async () => {
+    const { port } = await start({
+      fetch: () => new Response('abc', { headers: { 'content-length': '3', 'x-kept': 'yes' } }),
+    })
 
-        const res = await fetchRaw(port, 'GET', '/fixed')
-        assert.ok(res)
-        assertLength(res, 3)
-        assert.equal(res.body.toString(), 'abc')
-        assert.deepEqual(values(res, 'x-kept'), ['yes'])
-      })
+    const res = await fetchRaw(port, 'GET', '/fixed')
+    assert.ok(res)
+    assertLength(res, 3)
+    assert.equal(res.body.toString(), 'abc')
+    assert.deepEqual(values(res, 'x-kept'), ['yes'])
+  })
 
-      it('drops a forwarded transfer-encoding header', { timeout: 5000 }, async () => {
-        const { port } = await start({
-          mode,
-          fetch: () => new Response('abc', { headers: { 'transfer-encoding': 'chunked' } }),
-        })
+  it('drops a forwarded transfer-encoding header', { timeout: 5000 }, async () => {
+    const { port } = await start({
+      fetch: () => new Response('abc', { headers: { 'transfer-encoding': 'chunked' } }),
+    })
 
-        const res = await fetchRaw(port, 'GET', '/te')
-        assert.ok(res)
-        assert.equal(res.body.toString(), 'abc')
-        if (mode === 'optimized') {
-          assertLength(res, 3)
-        } else {
-          // A native body is a stream of unknown length, so uWS chunks it - with its own header only
-          assert.deepEqual(values(res, 'transfer-encoding'), ['chunked'])
-          assert.deepEqual(values(res, 'content-length'), [])
-        }
-      })
+    const res = await fetchRaw(port, 'GET', '/te')
+    assert.ok(res)
+    assert.equal(res.body.toString(), 'abc')
+    assertLength(res, 3)
+  })
 
-      it('sends one Content-Length: 0 for an empty body that declares it', { timeout: 5000 }, async () => {
-        const { port } = await start({
-          mode,
-          fetch: (req) => new Response(req.url.endsWith('/null') ? null : '', { headers: { 'content-length': '0' } }),
-        })
+  it('sends one Content-Length: 0 for an empty body that declares it', { timeout: 5000 }, async () => {
+    const { port } = await start({
+      fetch: (req) => new Response(req.url.endsWith('/null') ? null : '', { headers: { 'content-length': '0' } }),
+    })
 
-        for (const path of ['/empty', '/null']) {
-          const res = await fetchRaw(port, 'GET', path)
-          assert.ok(res, path)
-          assertLength(res, 0)
-          assert.equal(res.body.length, 0)
-        }
-      })
+    for (const path of ['/empty', '/null']) {
+      const res = await fetchRaw(port, 'GET', path)
+      assert.ok(res, path)
+      assertLength(res, 0)
+      assert.equal(res.body.length, 0)
+    }
+  })
 
-      it('reports a declared length on a HEAD answer without a body', { timeout: 5000 }, async () => {
-        const { port } = await start({
-          mode,
-          fetch: (req) =>
-            req.method === 'HEAD'
-              ? new Response(null, { headers: { 'content-length': '5', 'content-type': 'text/plain' } })
-              : new Response('after'),
-        })
+  it('reports a declared length on a HEAD answer without a body', { timeout: 5000 }, async () => {
+    const { port } = await start({
+      fetch: (req) =>
+        req.method === 'HEAD'
+          ? new Response(null, { headers: { 'content-length': '5', 'content-type': 'text/plain' } })
+          : new Response('after'),
+    })
 
-        const conn = await connect(port)
-        try {
-          conn.send('HEAD', '/head')
-          const head = await conn.next(true)
-          assert.ok(head)
-          assert.equal(head.status, 200)
-          assertLength(head, 5)
+    const conn = await connect(port)
+    try {
+      conn.send('HEAD', '/head')
+      const head = await conn.next(true)
+      assert.ok(head)
+      assert.equal(head.status, 200)
+      assertLength(head, 5)
 
-          // No body bytes went out, so the next response on the connection parses cleanly
-          conn.send('GET', '/after')
-          const after = await conn.next()
-          assert.ok(after)
-          assert.equal(after.body.toString(), 'after')
-        } finally {
-          conn.socket.destroy()
-        }
-      })
+      // No body bytes went out, so the next response on the connection parses cleanly
+      conn.send('GET', '/after')
+      const after = await conn.next()
+      assert.ok(after)
+      assert.equal(after.body.toString(), 'after')
+    } finally {
+      conn.socket.destroy()
+    }
+  })
 
-      it('sends no Content-Length on a HEAD answer that declares none', { timeout: 5000 }, async () => {
-        const { port } = await start({
-          mode,
-          fetch: (req) =>
-            req.method === 'HEAD'
-              ? new Response(null, { headers: { 'content-type': 'text/plain' } })
-              : new Response('after'),
-        })
+  it('sends no Content-Length on a HEAD answer that declares none', { timeout: 5000 }, async () => {
+    const { port } = await start({
+      fetch: (req) =>
+        req.method === 'HEAD'
+          ? new Response(null, { headers: { 'content-type': 'text/plain' } })
+          : new Response('after'),
+    })
 
-        const conn = await connect(port)
-        try {
-          conn.send('HEAD', '/head')
-          const head = await within(conn.next(true), 2000, 'no answer to the HEAD request')
-          assert.ok(head)
-          assert.deepEqual(values(head, 'content-length'), [])
-          assert.deepEqual(values(head, 'transfer-encoding'), [])
+    const conn = await connect(port)
+    try {
+      conn.send('HEAD', '/head')
+      const head = await within(conn.next(true), 2000, 'no answer to the HEAD request')
+      assert.ok(head)
+      assert.deepEqual(values(head, 'content-length'), [])
+      assert.deepEqual(values(head, 'transfer-encoding'), [])
 
-          conn.send('GET', '/after')
-          const after = await within(conn.next(), 2000, 'no answer to the GET after the HEAD')
-          assert.equal(after?.body.toString(), 'after')
-        } finally {
-          conn.socket.destroy()
-        }
-      })
+      conn.send('GET', '/after')
+      const after = await within(conn.next(), 2000, 'no answer to the GET after the HEAD')
+      assert.equal(after?.body.toString(), 'after')
+    } finally {
+      conn.socket.destroy()
+    }
+  })
 
-      it('answers a GET with no body and a declared length with an empty body', { timeout: 5000 }, async () => {
-        const { port } = await start({
-          mode,
-          fetch: (req) =>
-            new URL(req.url).pathname === '/next'
-              ? new Response('next')
-              : new Response(null, { headers: { 'content-length': '5' } }),
-        })
+  it('answers a GET with no body and a declared length with an empty body', { timeout: 5000 }, async () => {
+    const { port } = await start({
+      fetch: (req) =>
+        new URL(req.url).pathname === '/next'
+          ? new Response('next')
+          : new Response(null, { headers: { 'content-length': '5' } }),
+    })
 
-        const conn = await connect(port)
-        try {
-          conn.send('GET', '/empty')
-          const res = await within(conn.next(), 2000, 'the response waits for a body that never comes')
-          assert.ok(res)
-          assertLength(res, 0)
-          assert.equal(res.body.length, 0)
+    const conn = await connect(port)
+    try {
+      conn.send('GET', '/empty')
+      const res = await within(conn.next(), 2000, 'the response waits for a body that never comes')
+      assert.ok(res)
+      assertLength(res, 0)
+      assert.equal(res.body.length, 0)
 
-          conn.send('GET', '/next')
-          const next = await within(conn.next(), 2000, 'no answer to the next request')
-          assert.equal(next?.body.toString(), 'next')
-        } finally {
-          conn.socket.destroy()
-        }
-      })
+      conn.send('GET', '/next')
+      const next = await within(conn.next(), 2000, 'no answer to the next request')
+      assert.equal(next?.body.toString(), 'next')
+    } finally {
+      conn.socket.destroy()
+    }
+  })
 
-      it('reports a declared length on a 304 without a body', { timeout: 5000 }, async () => {
-        const { port } = await start({
-          mode,
-          fetch: (req) =>
-            new URL(req.url).pathname === '/cached'
-              ? new Response(null, { status: 304, headers: { 'content-length': '5', etag: '"v1"' } })
-              : new Response('after'),
-        })
+  it('reports a declared length on a 304 without a body', { timeout: 5000 }, async () => {
+    const { port } = await start({
+      fetch: (req) =>
+        new URL(req.url).pathname === '/cached'
+          ? new Response(null, { status: 304, headers: { 'content-length': '5', etag: '"v1"' } })
+          : new Response('after'),
+    })
 
-        const conn = await connect(port)
-        try {
-          conn.send('GET', '/cached')
-          const res = await within(conn.next(true), 2000, 'no answer to the conditional GET')
-          assert.ok(res)
-          assert.equal(res.status, 304)
-          assertLength(res, 5)
+    const conn = await connect(port)
+    try {
+      conn.send('GET', '/cached')
+      const res = await within(conn.next(true), 2000, 'no answer to the conditional GET')
+      assert.ok(res)
+      assert.equal(res.status, 304)
+      assertLength(res, 5)
 
-          conn.send('GET', '/after')
-          const after = await within(conn.next(), 2000, 'no answer to the GET after the 304')
-          assert.equal(after?.body.toString(), 'after')
-        } finally {
-          conn.socket.destroy()
-        }
-      })
+      conn.send('GET', '/after')
+      const after = await within(conn.next(), 2000, 'no answer to the GET after the 304')
+      assert.equal(after?.body.toString(), 'after')
+    } finally {
+      conn.socket.destroy()
+    }
+  })
 
-      it('streams a body with a declared length under one Content-Length', { timeout: 5000 }, async () => {
-        const { port } = await start({
-          mode,
-          fetch: () => new Response(streamOf('chunk1', 'chunk2', 'chunk3'), { headers: { 'content-length': '18' } }),
-        })
+  it('streams a body with a declared length under one Content-Length', { timeout: 5000 }, async () => {
+    const { port } = await start({
+      fetch: () => new Response(streamOf('chunk1', 'chunk2', 'chunk3'), { headers: { 'content-length': '18' } }),
+    })
 
-        const res = await fetchRaw(port, 'GET', '/stream')
-        assert.ok(res)
-        assertLength(res, 18)
-        assert.equal(res.body.toString(), 'chunk1chunk2chunk3')
-      })
+    const res = await fetchRaw(port, 'GET', '/stream')
+    assert.ok(res)
+    assertLength(res, 18)
+    assert.equal(res.body.toString(), 'chunk1chunk2chunk3')
+  })
 
-      it('keeps a streamed body without a declared length chunked', { timeout: 5000 }, async () => {
-        const { port } = await start({ mode, fetch: () => new Response(streamOf('part1', 'part2')) })
+  it('keeps a streamed body without a declared length chunked', { timeout: 5000 }, async () => {
+    const { port } = await start({ fetch: () => new Response(streamOf('part1', 'part2')) })
 
-        const res = await fetchRaw(port, 'GET', '/chunked')
-        assert.ok(res)
-        assert.deepEqual(values(res, 'transfer-encoding'), ['chunked'])
-        assert.deepEqual(values(res, 'content-length'), [])
-        assert.equal(res.body.toString(), 'part1part2')
-      })
+    const res = await fetchRaw(port, 'GET', '/chunked')
+    assert.ok(res)
+    assert.deepEqual(values(res, 'transfer-encoding'), ['chunked'])
+    assert.deepEqual(values(res, 'content-length'), [])
+    assert.equal(res.body.toString(), 'part1part2')
+  })
 
-      it('closes the connection when the source is shorter or longer than declared', { timeout: 5000 }, async () => {
-        const { port } = await start({
-          mode,
-          fetch: (req) => {
-            const path = new URL(req.url).pathname
-            if (path === '/short') return new Response(streamOf('abc'), { headers: { 'content-length': '5' } })
-            if (path === '/long-chunk') return new Response(streamOf('abcdef'), { headers: { 'content-length': '5' } })
-            if (path === '/long-tail')
-              return new Response(streamOf('abcde', 'f'), { headers: { 'content-length': '5' } })
-            return new Response('ok')
+  it('closes the connection when the source is shorter or longer than declared', { timeout: 5000 }, async () => {
+    const { port } = await start({
+      fetch: (req) => {
+        const path = new URL(req.url).pathname
+        if (path === '/short') return new Response(streamOf('abc'), { headers: { 'content-length': '5' } })
+        if (path === '/long-chunk') return new Response(streamOf('abcdef'), { headers: { 'content-length': '5' } })
+        if (path === '/long-tail') return new Response(streamOf('abcde', 'f'), { headers: { 'content-length': '5' } })
+        return new Response('ok')
+      },
+    })
+
+    for (const path of ['/short', '/long-chunk', '/long-tail']) {
+      assert.equal(await fetchRaw(port, 'GET', path), null, `${path} should not get a complete response`)
+    }
+    const res = await fetchRaw(port, 'GET', '/ok')
+    assert.ok(res)
+    assert.equal(res.body.toString(), 'ok')
+  })
+
+  it('closes the connection when a body with a declared length errors', { timeout: 5000 }, async () => {
+    const { port } = await start({
+      fetch: () => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('ab'))
+            setTimeout(() => controller.error(new Error('source failed')), 20)
           },
         })
+        return new Response(body, { headers: { 'content-length': '5' } })
+      },
+    })
 
-        for (const path of ['/short', '/long-chunk', '/long-tail']) {
-          assert.equal(await fetchRaw(port, 'GET', path), null, `${path} should not get a complete response`)
-        }
-        const res = await fetchRaw(port, 'GET', '/ok')
+    assert.equal(await fetchRaw(port, 'GET', '/broken'), null)
+  })
+
+  it('sends no Content-Length on a 204', { timeout: 5000 }, async () => {
+    const { port } = await start({
+      fetch: (req) => {
+        const path = new URL(req.url).pathname
+        if (path === '/declared') return new Response(null, { status: 204, headers: { 'content-length': '0' } })
+        if (path === '/none') return new Response(null, { status: 204 })
+        return new Response('after')
+      },
+    })
+
+    const conn = await connect(port)
+    try {
+      for (const path of ['/none', '/declared']) {
+        conn.send('GET', path)
+        const res = await within(conn.next(true), 2000, `no answer for ${path}`)
         assert.ok(res)
-        assert.equal(res.body.toString(), 'ok')
-      })
-
-      it('closes the connection when a body with a declared length errors', { timeout: 5000 }, async () => {
-        const { port } = await start({
-          mode,
-          fetch: () => {
-            const body = new ReadableStream<Uint8Array>({
-              start(controller) {
-                controller.enqueue(new TextEncoder().encode('ab'))
-                setTimeout(() => controller.error(new Error('source failed')), 20)
-              },
-            })
-            return new Response(body, { headers: { 'content-length': '5' } })
-          },
-        })
-
-        assert.equal(await fetchRaw(port, 'GET', '/broken'), null)
-      })
-
-      it('sends no Content-Length on a 204', { timeout: 5000 }, async () => {
-        const { port } = await start({
-          mode,
-          fetch: (req) => {
-            const path = new URL(req.url).pathname
-            if (path === '/declared') return new Response(null, { status: 204, headers: { 'content-length': '0' } })
-            if (path === '/none') return new Response(null, { status: 204 })
-            return new Response('after')
-          },
-        })
-
-        const conn = await connect(port)
-        try {
-          for (const path of ['/none', '/declared']) {
-            conn.send('GET', path)
-            const res = await within(conn.next(true), 2000, `no answer for ${path}`)
-            assert.ok(res)
-            assert.equal(res.status, 204)
-            assert.deepEqual(values(res, 'content-length'), [], path)
-            assert.deepEqual(values(res, 'transfer-encoding'), [], path)
-          }
-          conn.send('GET', '/after')
-          const after = await within(conn.next(), 2000, 'no answer after the 204s')
-          assert.equal(after?.body.toString(), 'after')
-        } finally {
-          conn.socket.destroy()
-        }
-      })
-
-      it('cancels a chunked source when the client goes away', { timeout: 5000 }, async () => {
-        let cancelled = false
-        let timer: ReturnType<typeof setInterval> | undefined
-        const { port } = await start({
-          mode,
-          fetch: () =>
-            new Response(
-              new ReadableStream<Uint8Array>({
-                start(controller) {
-                  timer = setInterval(() => controller.enqueue(new TextEncoder().encode('data: tick\n\n')), 10)
-                },
-                cancel() {
-                  cancelled = true
-                  clearInterval(timer)
-                },
-              }),
-            ),
-        })
-
-        const conn = await connect(port)
-        try {
-          conn.send('GET', '/events')
-          await sleep(100)
-          conn.socket.destroy()
-          await until(() => cancelled, 2000)
-        } finally {
-          clearInterval(timer)
-          conn.socket.destroy()
-        }
-      })
-
-      for (const framing of ['chunked', 'declared-length'] as const) {
-        it(`cancels a ${framing} source that has gone quiet when the client goes away`, { timeout: 5000 }, async () => {
-          let cancelled = false
-          const { port } = await start({
-            mode,
-            fetch: () =>
-              new Response(
-                new ReadableStream<Uint8Array>({
-                  start(controller) {
-                    controller.enqueue(new TextEncoder().encode('data: 1\n\n'))
-                  },
-                  cancel() {
-                    cancelled = true
-                  },
-                }),
-                framing === 'chunked' ? undefined : { headers: { 'content-length': '1000' } },
-              ),
-          })
-
-          const conn = await connect(port)
-          try {
-            const first = once(conn.socket, 'data')
-            conn.send('GET', '/events')
-            await within(first, 2000, 'the first event did not arrive')
-            conn.socket.destroy()
-            // The source sends nothing more, so only the client going away can stop it
-            await until(() => cancelled, 200)
-          } finally {
-            conn.socket.destroy()
-          }
-        })
+        assert.equal(res.status, 204)
+        assert.deepEqual(values(res, 'content-length'), [], path)
+        assert.deepEqual(values(res, 'transfer-encoding'), [], path)
       }
+      conn.send('GET', '/after')
+      const after = await within(conn.next(), 2000, 'no answer after the 204s')
+      assert.equal(after?.body.toString(), 'after')
+    } finally {
+      conn.socket.destroy()
+    }
+  })
 
-      it('gives up an unread request body that piles up while the response waits for the client', {
-        timeout: 15000,
-      }, async () => {
-        const total = 16 * 1024 * 1024
-        let bodyError = ''
-        const { port } = await start({
-          mode,
-          maxBodySize: false,
-          fetch: (req) => {
-            req.body!.getReader().closed.catch((error: Error) => {
-              bodyError = error.message
-            })
-            return new Response(sized(total), { headers: { 'content-length': String(total) } })
-          },
-        })
-
-        const conn = await connect(port)
-        try {
-          // The response fills the socket and waits; the body that arrives meanwhile is read off the socket
-          conn.socket.pause()
-          conn.socket.write(`POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${8 * 1024 * 1024}\r\n\r\n`)
-          await sleep(200)
-          conn.socket.write(Buffer.alloc(6 * 1024 * 1024, 97))
-          await until(() => bodyError !== '', 3000).catch(() => {})
-          assert.match(bodyError, /piled up unread/, 'the unread body was kept whole while the response waited')
-
-          conn.socket.resume()
-          const res = await within(conn.next(), 10000, 'the response did not arrive')
-          assert.equal(res?.body.length, total)
-        } finally {
-          conn.socket.destroy()
-        }
-      })
-
-      it('closes the connection when a chunked body errors', { timeout: 5000 }, async () => {
-        const { port } = await start({
-          mode,
-          fetch: () => {
-            const body = new ReadableStream<Uint8Array>({
-              start(controller) {
-                controller.enqueue(new TextEncoder().encode('ab'))
-                setTimeout(() => controller.error(new Error('source failed')), 20)
-              },
-            })
-            return new Response(body)
-          },
-        })
-
-        assert.equal(await fetchRaw(port, 'GET', '/broken'), null, 'the cut-off body ended like a complete one')
-      })
-
-      for (const framing of ['declared-length', 'chunked'] as const) {
-        const init = framing === 'chunked' ? undefined : { headers: { 'content-length': String(16 * 1024 * 1024) } }
-        const upload = `POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${4 * 1024 * 1024}\r\n\r\n`
-
-        it(`keeps sending a ${framing} response when the unread request body fills up meanwhile`, {
-          timeout: 15000,
-        }, async () => {
-          const { port } = await start({
-            mode,
-            maxBodySize: false,
-            fetch: () => new Response(sized(16 * 1024 * 1024), init),
-          })
-
-          const conn = await connect(port)
-          try {
-            // The response fills the socket and waits for a writable event; the body that arrives then is not read
-            conn.socket.pause()
-            conn.socket.write(upload)
-            await sleep(200)
-            conn.socket.write(Buffer.alloc(1024 * 1024, 97))
-            await sleep(200)
-            conn.socket.resume()
-            const res = await within(conn.next(), 10000, 'the response stalled behind the paused request body')
-            assert.ok(res)
-            assert.equal(res.body.length, 16 * 1024 * 1024)
-          } finally {
-            conn.socket.destroy()
-          }
-        })
-
-        it(`sends a ${framing} response after the unread request body has paused the socket`, {
-          timeout: 15000,
-        }, async () => {
-          const { port } = await start({
-            mode,
-            maxBodySize: false,
-            fetch: async () => {
-              await sleep(200)
-              return new Response(sized(16 * 1024 * 1024), init)
+  it('cancels a chunked source when the client goes away', { timeout: 5000 }, async () => {
+    let cancelled = false
+    let timer: ReturnType<typeof setInterval> | undefined
+    const { port } = await start({
+      fetch: () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              timer = setInterval(() => controller.enqueue(new TextEncoder().encode('data: tick\n\n')), 10)
             },
-          })
+            cancel() {
+              cancelled = true
+              clearInterval(timer)
+            },
+          }),
+        ),
+    })
 
-          const conn = await connect(port)
-          try {
-            conn.socket.write(upload)
-            conn.socket.write(Buffer.alloc(1024 * 1024, 97))
-            const res = await within(conn.next(), 10000, 'the response stalled behind the paused request body')
-            assert.ok(res)
-            assert.equal(res.body.length, 16 * 1024 * 1024)
-          } finally {
-            conn.socket.destroy()
-          }
-        })
+    const conn = await connect(port)
+    try {
+      conn.send('GET', '/events')
+      await sleep(100)
+      conn.socket.destroy()
+      await until(() => cancelled, 2000)
+    } finally {
+      clearInterval(timer)
+      conn.socket.destroy()
+    }
+  })
+
+  for (const framing of ['chunked', 'declared-length'] as const) {
+    it(`cancels a ${framing} source that has gone quiet when the client goes away`, { timeout: 5000 }, async () => {
+      let cancelled = false
+      const { port } = await start({
+        fetch: () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('data: 1\n\n'))
+              },
+              cancel() {
+                cancelled = true
+              },
+            }),
+            framing === 'chunked' ? undefined : { headers: { 'content-length': '1000' } },
+          ),
+      })
+
+      const conn = await connect(port)
+      try {
+        const first = once(conn.socket, 'data')
+        conn.send('GET', '/events')
+        await within(first, 2000, 'the first event did not arrive')
+        conn.socket.destroy()
+        // The source sends nothing more, so only the client going away can stop it
+        await until(() => cancelled, 200)
+      } finally {
+        conn.socket.destroy()
       }
+    })
+  }
 
-      for (const sync of [true, false]) {
-        it(`closes the connection when writing the response throws midway (${sync ? 'sync' : 'async'} fetch)`, {
-          timeout: 5000,
-        }, async () => {
-          const broken = { status: 200 } as unknown as Response
-          const { port } = await start({
-            mode,
-            logger: silent,
-            fetch: sync ? () => broken : async () => broken,
-          })
-
-          const conn = await connect(port)
-          try {
-            conn.send('GET', '/broken')
-            assert.equal(await within(conn.next(), 2000, 'the half-written response was left open'), null)
-          } finally {
-            conn.socket.destroy()
-          }
+  it('gives up an unread request body that piles up while the response waits for the client', {
+    timeout: 15000,
+  }, async () => {
+    const total = 16 * 1024 * 1024
+    let bodyError = ''
+    const { port } = await start({
+      maxBodySize: false,
+      fetch: (req) => {
+        req.body!.getReader().closed.catch((error: Error) => {
+          bodyError = error.message
         })
+        return new Response(sized(total), { headers: { 'content-length': String(total) } })
+      },
+    })
+
+    const conn = await connect(port)
+    try {
+      // The response fills the socket and waits; the body that arrives meanwhile is read off the socket
+      conn.socket.pause()
+      conn.socket.write(`POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${8 * 1024 * 1024}\r\n\r\n`)
+      await sleep(200)
+      conn.socket.write(Buffer.alloc(6 * 1024 * 1024, 97))
+      await until(() => bodyError !== '', 3000).catch(() => {})
+      assert.match(bodyError, /piled up unread/, 'the unread body was kept whole while the response waited')
+
+      conn.socket.resume()
+      const res = await within(conn.next(), 10000, 'the response did not arrive')
+      assert.equal(res?.body.length, total)
+    } finally {
+      conn.socket.destroy()
+    }
+  })
+
+  it('closes the connection when a chunked body errors', { timeout: 5000 }, async () => {
+    const { port } = await start({
+      fetch: () => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('ab'))
+            setTimeout(() => controller.error(new Error('source failed')), 20)
+          },
+        })
+        return new Response(body)
+      },
+    })
+
+    assert.equal(await fetchRaw(port, 'GET', '/broken'), null, 'the cut-off body ended like a complete one')
+  })
+
+  for (const framing of ['declared-length', 'chunked'] as const) {
+    const init = framing === 'chunked' ? undefined : { headers: { 'content-length': String(16 * 1024 * 1024) } }
+    const upload = `POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${4 * 1024 * 1024}\r\n\r\n`
+
+    it(`keeps sending a ${framing} response when the unread request body fills up meanwhile`, {
+      timeout: 15000,
+    }, async () => {
+      const { port } = await start({
+        maxBodySize: false,
+        fetch: () => new Response(sized(16 * 1024 * 1024), init),
+      })
+
+      const conn = await connect(port)
+      try {
+        // The response fills the socket and waits for a writable event; the body that arrives then is not read
+        conn.socket.pause()
+        conn.socket.write(upload)
+        await sleep(200)
+        conn.socket.write(Buffer.alloc(1024 * 1024, 97))
+        await sleep(200)
+        conn.socket.resume()
+        const res = await within(conn.next(), 10000, 'the response stalled behind the paused request body')
+        assert.ok(res)
+        assert.equal(res.body.length, 16 * 1024 * 1024)
+      } finally {
+        conn.socket.destroy()
+      }
+    })
+
+    it(`sends a ${framing} response after the unread request body has paused the socket`, {
+      timeout: 15000,
+    }, async () => {
+      const { port } = await start({
+        maxBodySize: false,
+        fetch: async () => {
+          await sleep(200)
+          return new Response(sized(16 * 1024 * 1024), init)
+        },
+      })
+
+      const conn = await connect(port)
+      try {
+        conn.socket.write(upload)
+        conn.socket.write(Buffer.alloc(1024 * 1024, 97))
+        const res = await within(conn.next(), 10000, 'the response stalled behind the paused request body')
+        assert.ok(res)
+        assert.equal(res.body.length, 16 * 1024 * 1024)
+      } finally {
+        conn.socket.destroy()
+      }
+    })
+  }
+
+  for (const sync of [true, false]) {
+    it(`closes the connection when writing the response throws midway (${sync ? 'sync' : 'async'} fetch)`, {
+      timeout: 5000,
+    }, async () => {
+      const broken = { status: 200 } as unknown as Response
+      const { port } = await start({
+        logger: silent,
+        fetch: sync ? () => broken : async () => broken,
+      })
+
+      const conn = await connect(port)
+      try {
+        conn.send('GET', '/broken')
+        assert.equal(await within(conn.next(), 2000, 'the half-written response was left open'), null)
+      } finally {
+        conn.socket.destroy()
       }
     })
   }
@@ -817,61 +786,56 @@ describe('a declared Content-Length over maxBodySize', () => {
     }
   }
 
-  for (const mode of MODES) {
-    describe(`${mode} mode`, () => {
-      it('answers a request that sends only the headers with a 413 that says Connection: close', {
-        timeout: 5000,
-      }, async () => {
-        let called = false
-        const { port } = await start({
-          mode,
-          maxBodySize: 1000,
-          fetch: () => {
-            called = true
-            return new Response('ok')
-          },
-        })
-        const conn = await connect(port)
-        try {
-          conn.socket.write('POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5000\r\n\r\n')
-          const res = await within(conn.next(), 2000, 'no answer')
-          assert.equal(res?.status, 413)
-          // The client closes as told; one that does not is closed by uWS's idle timeout, about 10 s
-          assert.deepEqual(values(res!, 'connection'), ['close'])
-          assert.equal(called, false)
-        } finally {
-          conn.socket.destroy()
-        }
-      })
-
-      it('says Connection: close on the 413 to an upload under way, which gets it', { timeout: 10000 }, async () => {
-        const { port } = await start({ mode, maxBodySize: 1000, fetch: () => new Response('ok') })
-        assert.deepEqual(await upload(port), { status: 413, connection: 'close' })
-      })
-
-      it('gets the 413 to a client whose body starts in a read of its own', { timeout: 10000 }, async () => {
-        const { port } = await start({ mode, maxBodySize: 1000, fetch: () => new Response('ok') })
-        assert.match(await writeThenRead(port, 30), /^HTTP\/1\.1 413\r\n/)
-      })
-
-      it('says Connection: close on the 413 after the 100 Continue uWS sends', { timeout: 5000 }, async () => {
-        const { port } = await start({ mode, maxBodySize: 1000, fetch: () => new Response('ok') })
-        const conn = await connect(port)
-        try {
-          conn.socket.write(
-            'POST /upload HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5000\r\n\r\n',
-          )
-          const interim = await within(conn.next(), 2000, 'no 100 Continue')
-          assert.equal(interim?.status, 100)
-          const res = await within(conn.next(), 2000, 'no answer')
-          assert.equal(res?.status, 413)
-          assert.deepEqual(values(res!, 'connection'), ['close'])
-        } finally {
-          conn.socket.destroy()
-        }
-      })
+  it('answers a request that sends only the headers with a 413 that says Connection: close', {
+    timeout: 5000,
+  }, async () => {
+    let called = false
+    const { port } = await start({
+      maxBodySize: 1000,
+      fetch: () => {
+        called = true
+        return new Response('ok')
+      },
     })
-  }
+    const conn = await connect(port)
+    try {
+      conn.socket.write('POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5000\r\n\r\n')
+      const res = await within(conn.next(), 2000, 'no answer')
+      assert.equal(res?.status, 413)
+      // The client closes as told; one that does not is closed by uWS's idle timeout, about 10 s
+      assert.deepEqual(values(res!, 'connection'), ['close'])
+      assert.equal(called, false)
+    } finally {
+      conn.socket.destroy()
+    }
+  })
+
+  it('says Connection: close on the 413 to an upload under way, which gets it', { timeout: 10000 }, async () => {
+    const { port } = await start({ maxBodySize: 1000, fetch: () => new Response('ok') })
+    assert.deepEqual(await upload(port), { status: 413, connection: 'close' })
+  })
+
+  it('gets the 413 to a client whose body starts in a read of its own', { timeout: 10000 }, async () => {
+    const { port } = await start({ maxBodySize: 1000, fetch: () => new Response('ok') })
+    assert.match(await writeThenRead(port, 30), /^HTTP\/1\.1 413\r\n/)
+  })
+
+  it('says Connection: close on the 413 after the 100 Continue uWS sends', { timeout: 5000 }, async () => {
+    const { port } = await start({ maxBodySize: 1000, fetch: () => new Response('ok') })
+    const conn = await connect(port)
+    try {
+      conn.socket.write(
+        'POST /upload HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5000\r\n\r\n',
+      )
+      const interim = await within(conn.next(), 2000, 'no 100 Continue')
+      assert.equal(interim?.status, 100)
+      const res = await within(conn.next(), 2000, 'no answer')
+      assert.equal(res?.status, 413)
+      assert.deepEqual(values(res!, 'connection'), ['close'])
+    } finally {
+      conn.socket.destroy()
+    }
+  })
 })
 
 describe('a Host header that makes no valid URL', () => {
@@ -880,30 +844,26 @@ describe('a Host header that makes no valid URL', () => {
     ['[::1', 'body'],
   ] as const
 
-  for (const mode of MODES) {
-    for (const [host, read] of cases) {
-      it(`reads the body through ${read} under Host ${host} in ${mode} mode`, { timeout: 5000 }, async () => {
-        const { port } = await start({
-          mode,
-          logger: silent,
-          fetch: async (req) =>
-            Response.json({ url: req.url, text: await (read === 'text' ? req.text() : new Response(req.body).text()) }),
-        })
-        const conn = await connect(port)
-        try {
-          conn.socket.write(
-            `POST /p?q=1 HTTP/1.1\r\nHost: ${host}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n`,
-          )
-          const res = await within(conn.next(), 2000, 'no answer')
-          assert.equal(res?.status, 200)
-          // Optimized mode keeps the URL as it came, as Bun and Deno do; a real Request needs one that parses
-          const url = mode === 'optimized' ? `http://${host}/p?q=1` : 'http://localhost/p?q=1'
-          assert.deepEqual(JSON.parse(res!.body.toString()), { url, text: 'hello' })
-        } finally {
-          conn.socket.destroy()
-        }
+  for (const [host, read] of cases) {
+    it(`reads the body through ${read} under Host ${host}`, { timeout: 5000 }, async () => {
+      const { port } = await start({
+        logger: silent,
+        fetch: async (req) =>
+          Response.json({ url: req.url, text: await (read === 'text' ? req.text() : new Response(req.body).text()) }),
       })
-    }
+      const conn = await connect(port)
+      try {
+        conn.socket.write(
+          `POST /p?q=1 HTTP/1.1\r\nHost: ${host}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n`,
+        )
+        const res = await within(conn.next(), 2000, 'no answer')
+        assert.equal(res?.status, 200)
+        // The URL keeps the Host as it came, as Bun and Deno do
+        assert.deepEqual(JSON.parse(res!.body.toString()), { url: `http://${host}/p?q=1`, text: 'hello' })
+      } finally {
+        conn.socket.destroy()
+      }
+    })
   }
 })
 
@@ -912,55 +872,32 @@ describe('a Host header with more than a host in it', () => {
   const refused = ['x/admin', 'x?q=/admin', 'x#f']
   const hosts = ['x\\admin']
 
-  for (const mode of MODES) {
-    it(`routes by the request target, not the Host, in ${mode} mode`, { timeout: 5000 }, async () => {
-      const app = new Miia({ logger: silent, shutdownHooks: false })
-      app.addRoute('GET', '/admin/public', () => ({ route: 'admin' }))
-      app.addRoute('GET', '/public', (ctx) => ({ route: 'public', url: ctx.req.url }))
-      await app.init()
-      apps.add(app)
-      const { port } = await start({ mode, fetch: app.fetch })
+  it('routes by the request target, not the Host', { timeout: 5000 }, async () => {
+    const app = new Miia({ logger: silent, shutdownHooks: false })
+    app.addRoute('GET', '/admin/public', () => ({ route: 'admin' }))
+    app.addRoute('GET', '/public', () => ({ route: 'public' }))
+    await app.init()
+    apps.add(app)
+    const { port } = await start({ fetch: app.fetch })
 
-      for (const host of refused) {
-        const conn = await connect(port)
-        try {
-          conn.socket.write(`GET /public HTTP/1.1\r\nHost: ${host}\r\n\r\n`)
-          const res = await within(conn.next(), 2000, `no answer under Host ${host}`)
-          assert.equal(res?.status, 400, `Host ${host}`)
-        } finally {
-          conn.socket.destroy()
-        }
-      }
-      for (const host of hosts) {
-        const conn = await connect(port)
-        try {
-          conn.socket.write(`GET /public HTTP/1.1\r\nHost: ${host}\r\n\r\n`)
-          const res = await within(conn.next(), 2000, `no answer under Host ${host}`)
-          assert.equal(res?.status, 200, `Host ${host}`)
-          const body = JSON.parse(res!.body.toString())
-          assert.equal(body.route, 'public', `Host ${host}`)
-          // Optimized mode keeps the Host in the URL as it came, as Bun and Deno do; native mode builds it on localhost
-          if (mode === 'native') assert.equal(body.url, 'http://localhost/public', `Host ${host}`)
-        } finally {
-          conn.socket.destroy()
-        }
-      }
-    })
-  }
-
-  it('keeps a Host that is host[:port] or [IPv6]:port in native mode', { timeout: 5000 }, async () => {
-    const { port } = await start({ mode: 'native', fetch: (req) => new Response(req.url) })
-    const cases = [
-      ['example.com:8080', 'http://example.com:8080/p?q=1'],
-      ['EXAMPLE.com', 'http://example.com/p?q=1'],
-      ['[::1]:8080', 'http://[::1]:8080/p?q=1'],
-    ]
-    for (const [host, url] of cases) {
+    for (const host of refused) {
       const conn = await connect(port)
       try {
-        conn.socket.write(`GET /p?q=1 HTTP/1.1\r\nHost: ${host}\r\n\r\n`)
+        conn.socket.write(`GET /public HTTP/1.1\r\nHost: ${host}\r\n\r\n`)
         const res = await within(conn.next(), 2000, `no answer under Host ${host}`)
-        assert.equal(res?.body.toString(), url)
+        assert.equal(res?.status, 400, `Host ${host}`)
+      } finally {
+        conn.socket.destroy()
+      }
+    }
+    for (const host of hosts) {
+      const conn = await connect(port)
+      try {
+        conn.socket.write(`GET /public HTTP/1.1\r\nHost: ${host}\r\n\r\n`)
+        const res = await within(conn.next(), 2000, `no answer under Host ${host}`)
+        assert.equal(res?.status, 200, `Host ${host}`)
+        const body = JSON.parse(res!.body.toString())
+        assert.equal(body.route, 'public', `Host ${host}`)
       } finally {
         conn.socket.destroy()
       }
@@ -969,58 +906,7 @@ describe('a Host header with more than a host in it', () => {
 })
 
 describe('a method a Request cannot carry', () => {
-  it('gets a 501 in native mode, and the connection carries on', { timeout: 5000 }, async () => {
-    let reached = false
-    const { port } = await start({
-      mode: 'native',
-      fetch: () => {
-        reached = true
-        return new Response('ok')
-      },
-    })
-    const conn = await connect(port)
-    try {
-      for (const method of ['TRACE', 'TRACK', 'CONNECT']) {
-        conn.send(method, '/')
-        const res = await within(conn.next(), 2000, `no answer to ${method}`)
-        assert.equal(res?.status, 501, method)
-        assert.deepEqual(JSON.parse(res!.body.toString()), {
-          statusCode: 501,
-          error: 'Not Implemented',
-          message: 'Not Implemented',
-        })
-      }
-      assert.equal(reached, false)
-      conn.send('GET', '/')
-      assert.equal((await within(conn.next(), 2000, 'no answer after the 501s'))?.status, 200)
-    } finally {
-      conn.socket.destroy()
-    }
-  })
-
-  it('drops the body of a refused request in native mode', { timeout: 5000 }, async () => {
-    const { port } = await start({ mode: 'native', fetch: () => new Response('ok') })
-    const conn = await connect(port)
-    try {
-      conn.socket.write('TRACE / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello')
-      assert.equal((await within(conn.next(), 2000, 'no answer to the TRACE'))?.status, 501)
-      conn.send('GET', '/')
-      const res = await within(conn.next(), 2000, 'no answer after the TRACE')
-      assert.equal(res?.status, 200)
-      assert.equal(res?.body.toString(), 'ok')
-    } finally {
-      conn.socket.destroy()
-    }
-  })
-
-  it('gets a 400 for a method that is not a token in native mode', { timeout: 5000 }, async () => {
-    const { port } = await start({ mode: 'native', fetch: () => new Response('ok') })
-    const res = await fetchRaw(port, 'GE(T', '/')
-    assert.equal(res?.status, 400)
-    assert.equal((await fetchRaw(port, 'GET', '/'))?.status, 200)
-  })
-
-  it('reaches the app in optimized mode, as on Bun and Deno', { timeout: 5000 }, async () => {
+  it('reaches the app, as on Bun and Deno', { timeout: 5000 }, async () => {
     const { port } = await start({ fetch: (req) => new Response(req.method) })
     const res = await fetchRaw(port, 'TRACE', '/')
     assert.equal(res?.status, 200)
@@ -1032,21 +918,21 @@ describe('idle keep-alive connections', () => {
   it('are closed after a HEAD answer with a declared length or a 204, as after any other', {
     timeout: 30000,
   }, async () => {
-    const cases = MODES.flatMap((mode) => [
-      { mode, method: 'HEAD', response: () => new Response(null, { headers: { 'content-length': '5' } }) },
-      { mode, method: 'GET', response: () => new Response(null, { status: 204 }) },
-    ])
+    const cases = [
+      { method: 'HEAD', response: () => new Response(null, { headers: { 'content-length': '5' } }) },
+      { method: 'GET', response: () => new Response(null, { status: 204 }) },
+    ]
     await Promise.all(
-      cases.map(async ({ mode, method, response }) => {
-        const { port } = await start({ mode, fetch: response })
+      cases.map(async ({ method, response }) => {
+        const { port } = await start({ fetch: response })
         const conn = await connect(port)
         try {
           const closed = once(conn.socket, 'close')
           conn.send(method, '/file')
-          const res = await within(conn.next(true), 2000, `${mode} ${method}: no answer`)
+          const res = await within(conn.next(true), 2000, `${method}: no answer`)
           assert.ok(res)
           // uWS closes an idle HTTP connection after about 10 s
-          await within(closed, 20000, `${mode} ${method} ${res.status}: the idle connection was still open after 20 s`)
+          await within(closed, 20000, `${method} ${res.status}: the idle connection was still open after 20 s`)
         } finally {
           conn.socket.destroy()
         }
@@ -1068,38 +954,35 @@ async function hasIPv6Loopback(): Promise<boolean> {
 const LOOPBACK6 = '0000:0000:0000:0000:0000:0000:0000:0001'
 
 describe('client address', () => {
-  for (const mode of MODES) {
-    it(`gives an IPv6 client's connection info as plain data in ${mode} mode`, { timeout: 5000 }, async (t) => {
-      if (!(await hasIPv6Loopback())) return t.skip('IPv6 loopback unavailable')
-      const { port } = await start({
-        hostname: '::1',
-        mode,
-        fetch: (req) => {
-          const conn = (req as any)._conn
-          return Response.json({ spread: { ...conn }, json: JSON.parse(JSON.stringify(conn)) })
-        },
-      })
-
-      const res = await fetchRaw(port, 'GET', '/conn', '::1')
-      assert.ok(res)
-      const seen = JSON.parse(res.body.toString())
-      assert.equal(seen.spread.remoteAddress, LOOPBACK6)
-      assert.equal(seen.json.remoteAddress, LOOPBACK6)
+  it("gives an IPv6 client's connection info as plain data", { timeout: 5000 }, async (t) => {
+    if (!(await hasIPv6Loopback())) return t.skip('IPv6 loopback unavailable')
+    const { port } = await start({
+      hostname: '::1',
+      fetch: (req) => {
+        const conn = (req as any)._conn
+        return Response.json({ spread: { ...conn }, json: JSON.parse(JSON.stringify(conn)) })
+      },
     })
 
-    it(`reports an IPv6 loopback client as uWS gives it in ${mode} mode`, { timeout: 5000 }, async (t) => {
-      if (!(await hasIPv6Loopback())) return t.skip('IPv6 loopback unavailable')
-      const { port } = await start({ hostname: '::1', mode, fetch: (req) => Response.json((req as any)._conn) })
+    const res = await fetchRaw(port, 'GET', '/conn', '::1')
+    assert.ok(res)
+    const seen = JSON.parse(res.body.toString())
+    assert.equal(seen.spread.remoteAddress, LOOPBACK6)
+    assert.equal(seen.json.remoteAddress, LOOPBACK6)
+  })
 
-      const res = await fetchRaw(port, 'GET', '/conn', '::1')
-      assert.ok(res)
-      const conn = JSON.parse(res.body.toString())
-      assert.equal(conn.remoteAddress, LOOPBACK6)
-      assert.equal(conn.family, 'IPv6')
-    })
-  }
+  it('reports an IPv6 loopback client as uWS gives it', { timeout: 5000 }, async (t) => {
+    if (!(await hasIPv6Loopback())) return t.skip('IPv6 loopback unavailable')
+    const { port } = await start({ hostname: '::1', fetch: (req) => Response.json((req as any)._conn) })
 
-  it('builds the connection info only when it is read in optimized mode', { timeout: 5000 }, async (t) => {
+    const res = await fetchRaw(port, 'GET', '/conn', '::1')
+    assert.ok(res)
+    const conn = JSON.parse(res.body.toString())
+    assert.equal(conn.remoteAddress, LOOPBACK6)
+    assert.equal(conn.family, 'IPv6')
+  })
+
+  it('builds the connection info only when it is read', { timeout: 5000 }, async (t) => {
     if (!(await hasIPv6Loopback())) return t.skip('IPv6 loopback unavailable')
     const { port } = await start({
       hostname: '::1',
@@ -1161,57 +1044,61 @@ function sleeper(state: { answered: number }) {
 }
 
 describe('shutdown', () => {
-  for (const mode of MODES) {
-    it(`close() waits for a request in flight in ${mode} mode`, { timeout: 5000 }, async () => {
-      const state = { answered: 0 }
-      const { handle, port } = await start({ mode, fetch: sleeper(state) })
-      handles.delete(handle)
+  it('close() waits for a request in flight', { timeout: 5000 }, async () => {
+    const state = { answered: 0 }
+    const { handle, port } = await start({ fetch: sleeper(state) })
+    handles.delete(handle)
 
-      const conn = await connect(port)
-      try {
-        conn.send('GET', '/slow?ms=300')
-        const response = conn.next()
-        await sleep(50)
-        const started = Date.now()
-        await handle.close()
-        assert.equal(state.answered, 1, 'close() resolved before the response was out')
-        assert.ok(Date.now() - started >= 200, `close() resolved after ${Date.now() - started} ms`)
-
-        const res = await response
-        assert.ok(res, 'the response was cut off')
-        assert.equal(res.status, 200)
-        assert.equal(res.body.toString(), 'slept 300')
-      } finally {
-        conn.socket.destroy()
-      }
-    })
-
-    it(`close() does not wait for a request whose client went away in ${mode} mode`, { timeout: 5000 }, async () => {
-      let reached = false
-      const { handle, port } = await start({
-        mode,
-        fetch: () => {
-          reached = true
-          return new Promise<Response>(() => {})
-        },
-      })
-      handles.delete(handle)
-
-      const conn = await connect(port)
-      conn.send('GET', '/hang')
-      await until(() => reached)
-      conn.socket.destroy()
+    const conn = await connect(port)
+    try {
+      conn.send('GET', '/slow?ms=300')
+      const response = conn.next()
+      await sleep(50)
       const started = Date.now()
       await handle.close()
-      assert.ok(Date.now() - started < 1000, `close() took ${Date.now() - started} ms`)
-    })
-  }
+      assert.equal(state.answered, 1, 'close() resolved before the response was out')
+      assert.ok(Date.now() - started >= 200, `close() resolved after ${Date.now() - started} ms`)
 
-  it('close() waits until a large streamed body has been sent in native mode', { timeout: 15000 }, async () => {
+      const res = await response
+      assert.ok(res, 'the response was cut off')
+      assert.equal(res.status, 200)
+      assert.equal(res.body.toString(), 'slept 300')
+    } finally {
+      conn.socket.destroy()
+    }
+  })
+
+  it('close() does not wait for a request whose client went away', { timeout: 5000 }, async () => {
+    let reached = false
+    const { handle, port } = await start({
+      fetch: () => {
+        reached = true
+        return new Promise<Response>(() => {})
+      },
+    })
+    handles.delete(handle)
+
+    const conn = await connect(port)
+    conn.send('GET', '/hang')
+    await until(() => reached)
+    conn.socket.destroy()
+    const started = Date.now()
+    await handle.close()
+    assert.ok(Date.now() - started < 1000, `close() took ${Date.now() - started} ms`)
+  })
+
+  it('close() waits until a large streamed body has been sent', { timeout: 15000 }, async () => {
     const total = 32 * 1024 * 1024
     const payload = new Uint8Array(total).fill(7)
-    // A chunked stream of one chunk; optimized mode hands a body in memory to uWS whole, and it counts as out then
-    const { handle, port } = await start({ mode: 'native', fetch: () => new Response(payload) })
+    // A chunked stream of one chunk; a body in memory goes to uWS whole, and it counts as out then
+    const body = () =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(payload)
+          controller.close()
+        },
+      })
+    const { handle, port } = await start({ fetch: () => new Response(body()) })
     handles.delete(handle)
 
     const conn = await connect(port)
@@ -1273,26 +1160,24 @@ describe('shutdown', () => {
     }
   })
 
-  for (const mode of MODES) {
-    it(`serves nothing on a kept-alive connection once close() has resolved in ${mode} mode`, {
-      timeout: 5000,
-    }, async () => {
-      const { handle, port } = await start({ mode, fetch: () => new Response('ok') })
-      handles.delete(handle)
+  it('serves nothing on a kept-alive connection once close() has resolved', {
+    timeout: 5000,
+  }, async () => {
+    const { handle, port } = await start({ fetch: () => new Response('ok') })
+    handles.delete(handle)
 
-      const conn = await connect(port)
-      try {
-        conn.send('GET', '/first')
-        assert.ok(await within(conn.next(), 2000, 'no answer to the first request'))
-        await handle.close()
-        conn.send('GET', '/after')
-        const after = await within(conn.next(), 2000, 'the connection was left open, unanswered')
-        assert.equal(after, null, 'a request was served after close()')
-      } finally {
-        conn.socket.destroy()
-      }
-    })
-  }
+    const conn = await connect(port)
+    try {
+      conn.send('GET', '/first')
+      assert.ok(await within(conn.next(), 2000, 'no answer to the first request'))
+      await handle.close()
+      conn.send('GET', '/after')
+      const after = await within(conn.next(), 2000, 'the connection was left open, unanswered')
+      assert.equal(after, null, 'a request was served after close()')
+    } finally {
+      conn.socket.destroy()
+    }
+  })
 
   it('close() resolves at once with nothing in flight, idle keep-alive included', { timeout: 5000 }, async () => {
     const { handle, port } = await start({ fetch: () => new Response('ok') })
@@ -1377,35 +1262,32 @@ describe('shutdown', () => {
     }
   })
 
-  for (const mode of MODES) {
-    it(`a fetch resolving to something sendResponse cannot write does not hold close() in ${mode} mode`, {
-      timeout: 5000,
-    }, async () => {
-      const unhandled: unknown[] = []
-      const onUnhandled = (reason: unknown) => unhandled.push(reason)
-      const emitter: NodeJS.EventEmitter = process
-      process.on('unhandledRejection', onUnhandled)
+  it('a fetch resolving to something sendResponse cannot write does not hold close()', {
+    timeout: 5000,
+  }, async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => unhandled.push(reason)
+    const emitter: NodeJS.EventEmitter = process
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const { handle, port } = await start({
+        logger: silent,
+        fetch: async () => ({ status: 200 }) as unknown as Response,
+      })
+      handles.delete(handle)
+      const conn = await connect(port)
       try {
-        const { handle, port } = await start({
-          mode,
-          logger: silent,
-          fetch: async () => ({ status: 200 }) as unknown as Response,
-        })
-        handles.delete(handle)
-        const conn = await connect(port)
-        try {
-          conn.send('GET', '/broken')
-          await sleep(100)
-          const started = Date.now()
-          await handle.close()
-          assert.ok(Date.now() - started < 500, `close() waited ${Date.now() - started} ms`)
-          assert.deepEqual(unhandled, [])
-        } finally {
-          conn.socket.destroy()
-        }
+        conn.send('GET', '/broken')
+        await sleep(100)
+        const started = Date.now()
+        await handle.close()
+        assert.ok(Date.now() - started < 500, `close() waited ${Date.now() - started} ms`)
+        assert.deepEqual(unhandled, [])
       } finally {
-        emitter.off('unhandledRejection', onUnhandled)
+        conn.socket.destroy()
       }
-    })
-  }
+    } finally {
+      emitter.off('unhandledRejection', onUnhandled)
+    }
+  })
 })

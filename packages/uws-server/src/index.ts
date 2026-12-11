@@ -21,23 +21,19 @@ import type { HttpResponse, us_listen_socket } from 'uWebSockets.js'
  * resumed from the stream's pull(), so the client uploads at the handler's
  * pace instead of filling memory.
  *
- * ## Modes
+ * ## Request and Response
  *
- * - **optimized** (default) - lazy Request proxy, LightResponse CACHE,
- *   sync handler path, lazy AbortController. For simple responses
- *   (string/null/Uint8Array), the entire request-response cycle is
- *   fully synchronous - zero Promises, one cork, one syscall.
- *
- * - **native** - standard Web API Request/Response objects,
- *   no proxies, no global overrides, full spec compliance.
- *   Every Response is the platform's own object; in optimized mode
- *   `instanceof Response` holds for LightResponse and for the platform's
- *   own (`fetch()`, `clone()`), which go out through the uncached path.
+ * Lazy Request proxy, LightResponse CACHE, sync handler path, lazy
+ * AbortController. For simple responses (string/null/Uint8Array), the
+ * entire request-response cycle is fully synchronous - zero Promises, one
+ * cork, one syscall. `instanceof Response` holds for LightResponse and for
+ * the platform's own (`fetch()`, `clone()`), which go out through the
+ * uncached path.
  *
  * After res.onAborted() fires, calling any method on res is undefined
  * behavior - every res.cork/write/end call is guarded by an `aborted` flag.
  *
- * ## Known Limitations (optimized mode)
+ * ## Known Limitations
  *
  * - Body can only be consumed once (matches Web API spec).
  * - Ending the response disposes an unread request body - the stream is
@@ -63,7 +59,7 @@ const DEFAULT_MAX_BODY_SIZE = 1_048_576 // 1MB
 // small
 const STREAM_PIECE = 65_536 // 64KB
 
-// ─── Lightweight Headers Proxy (optimized mode) ─────────────
+// ─── Lightweight Headers Proxy ───────────────────────────────
 //
 // Linear scan over headerPairs instead of new Headers().
 // uWS header keys are already lowercase - only the input name needs lowering.
@@ -109,7 +105,7 @@ function createHeadersProxy(pairs: [string, string][]): Headers {
   return proxy
 }
 
-// ─── Lightweight Request Proxy (optimized mode) ─────────────
+// ─── Lightweight Request Proxy ───────────────────────────────
 //
 // Object.create(requestProto) is ~100x cheaper than new Request().
 // Properties accessed on the hot path (url, method) are simple reads.
@@ -136,28 +132,6 @@ function toRequest(url: string, target: string, init: RequestInit): Request {
     if (URL.canParse(url)) throw error
     return new Request(`http://localhost${target}`, init)
   }
-}
-
-/**
- * The Host native mode builds the URL on: host[:port] or [IPv6]:port. A path, a query, a fragment, userinfo or a
- * backslash in it would move the request off its own path (`Host: x/admin` turns `GET /public` into
- * `/admin/public`), so such a Host gives way to `localhost`.
- */
-const PLAIN_HOST = /^(?:[\w.~!$&'()*+,;=%-]+|\[[\w:.%]+\])(?::\d*)?$/
-
-/**
- * The answer to a request native mode cannot build a `Request` for: a method fetch refuses (`CONNECT`, `TRACE`,
- * `TRACK`), which Bun and Deno hand to the app, gets a 501 - the request is valid, this mode cannot carry it; anything
- * else, such as a method that is not a token, a 400.
- */
-function refuseRequest(res: HttpResponse, method: string): void {
-  const status = method === 'CONNECT' || method === 'TRACE' || method === 'TRACK' ? 501 : 400
-  const error = status === 501 ? 'Not Implemented' : 'Bad Request'
-  res.cork(() => {
-    res.writeStatus(`${status}`)
-    res.writeHeader('content-type', 'application/json')
-    res.end(JSON.stringify({ statusCode: status, error, message: error }))
-  })
 }
 
 const requestProto: Record<string | symbol, any> = {
@@ -386,7 +360,7 @@ function createRequestProxy(
   return proxy
 }
 
-// ─── Cached Response (LightResponse, optimized mode) ────────
+// ─── Cached Response (LightResponse) ─────────────────────────
 //
 // Replaces globalThis.Response. For string/null/Uint8Array bodies,
 // stores [status, body, headers] in CACHE symbol - no GlobalResponse
@@ -534,8 +508,6 @@ export interface ServeOptions {
   fetch: (req: Request) => Response | Promise<Response>
   port?: number
   hostname?: string
-  /** @default 'optimized' */
-  mode?: 'optimized' | 'native'
   /** Bodies with Content-Length <= threshold are buffered as Promise<Uint8Array> for fast path.
    *  Larger or without Content-Length → ReadableStream. @default 102400 (100KB) */
   bufferThreshold?: number
@@ -558,7 +530,6 @@ export const serve = async ({
   port = 3000,
   hostname = '0.0.0.0',
   fetch: handler,
-  mode = 'optimized',
   bufferThreshold = DEFAULT_BUFFER_THRESHOLD,
   bodyHighWaterMark = DEFAULT_BODY_HIGH_WATER_MARK,
   maxBodySize = DEFAULT_MAX_BODY_SIZE,
@@ -570,7 +541,6 @@ export const serve = async ({
     throw new TypeError(`[uws-server] bodyHighWaterMark must be an integer >= 1, got ${bodyHighWaterMark}`)
   }
 
-  const native = mode === 'native'
   let listenSocket: us_listen_socket | null = null
 
   // Requests dispatched and not yet answered or aborted - close() waits for them
@@ -578,9 +548,7 @@ export const serve = async ({
   let drained: Promise<void> | null = null
   let resolveDrained = () => {}
 
-  if (!native) {
-    Object.defineProperty(globalThis, 'Response', { value: LightResponse, configurable: true })
-  }
+  Object.defineProperty(globalThis, 'Response', { value: LightResponse, configurable: true })
 
   const uWS = await import('uWebSockets.js')
   const app = (uWS.default ?? uWS).App()
@@ -640,7 +608,7 @@ export const serve = async ({
       return
     }
 
-    const shouldBuffer = !native && hasBody && contentLength >= 0 && contentLength <= bufferThreshold
+    const shouldBuffer = hasBody && contentLength >= 0 && contentLength <= bufferThreshold
     // A body with no valid Content-Length is capped in-stream at the request's `_bodyLimit`: the cap to start with
     // (null for none), narrowed by @miiajs/core to the matched route's own limit. uWS enforces the framing of a
     // declared length, and an oversized one was refused above. `!(contentLength >= 0)`, not `< 0`: a malformed header
@@ -662,7 +630,6 @@ export const serve = async ({
     let writing = false
     // The reader of a streamed response body - a client gone while it waits for the source cancels the source
     let reading: ReadableStreamDefaultReader<unknown> | null = null
-    let request: Request
     // Set for a body core may narrow the limit of: the `_bodyLimit` write of the request
     let narrowBodyLimit: ((limit: number | null) => void) | null = null
 
@@ -684,7 +651,7 @@ export const serve = async ({
       })
       bodyPromise.catch(() => {}) // prevent unhandled rejection if handler never reads body
     } else if (hasBody) {
-      // ── Stream path: large body, no Content-Length, or native mode ──
+      // ── Stream path: large body or no Content-Length ──
       const overLimit = (limit: number) => {
         // Set BEFORE controller.error: the onAborted handlers guard on
         // !bodyClosed, so this prevents a double-error on the controller.
@@ -710,7 +677,7 @@ export const serve = async ({
           start(controller) {
             bodyController = controller
             res.onData((chunk: ArrayBuffer, isLast: boolean) => {
-              // Errored on the limit already, or refused in native mode (no request then): drop the rest
+              // Errored on the limit already: drop the rest
               if (bodyClosed) return
               // Counted whatever the limit: what arrived before core narrowed it counts too
               received += chunk.byteLength
@@ -756,81 +723,44 @@ export const serve = async ({
 
     // ── 3. Create request + register onAborted (BEFORE dispatch!) ─
 
-    if (native) {
-      const target = query ? `${path}?${query}` : path
-      const ac = new AbortController()
-      const authority = host === '' ? `${hostname}:${port}` : PLAIN_HOST.test(host) ? host : 'localhost'
-      try {
-        request = toRequest(`http://${authority}${target}`, target, {
-          method,
-          headers: new Headers(headerPairs),
-          body,
-          signal: ac.signal,
-          // @ts-expect-error - duplex required for streaming request bodies in Node
-          duplex: hasBody ? 'half' : undefined,
-        })
-      } catch {
-        // What still comes of the body is dropped, as after any response
-        bodyClosed = true
-        refuseRequest(res, method)
-        return
+    const request = createRequestProxy(
+      method,
+      headerPairs,
+      body,
+      bodyPromise,
+      host,
+      hostname,
+      port,
+      path,
+      query,
+      address,
+      remotePort,
+      bodyLimit,
+    )
+    res.onAborted(() => {
+      aborted = true
+      wake?.()
+      reading?.cancel().catch(() => {})
+      finish()
+      ;(request as any)._aborted = true
+      if ((request as any)._ac) {
+        ;(request as any)._ac.abort(new Error('Client connection closed'))
       }
-      ;(request as any)._conn = connInfo(address, remotePort)
-      res.onAborted(() => {
-        aborted = true
-        wake?.()
-        reading?.cancel().catch(() => {})
-        finish()
-        ac.abort(new Error('Client connection closed'))
-        if (bodyController && !bodyClosed) {
-          bodyClosed = true
-          try {
-            bodyController.error(new Error('Request aborted'))
-          } catch {
-            /* already closed */
-          }
+      // Buffer path
+      if (bodyReject) {
+        bodyReject(new Error('Request aborted'))
+        bodyReject = null
+      }
+      // Stream path
+      if (bodyController && !bodyClosed) {
+        bodyClosed = true
+        try {
+          bodyController.error(new Error('Request aborted'))
+        } catch {
+          /* already closed */
         }
-      })
-    } else {
-      request = createRequestProxy(
-        method,
-        headerPairs,
-        body,
-        bodyPromise,
-        host,
-        hostname,
-        port,
-        path,
-        query,
-        address,
-        remotePort,
-        bodyLimit,
-      )
-      res.onAborted(() => {
-        aborted = true
-        wake?.()
-        reading?.cancel().catch(() => {})
-        finish()
-        ;(request as any)._aborted = true
-        if ((request as any)._ac) {
-          ;(request as any)._ac.abort(new Error('Client connection closed'))
-        }
-        // Buffer path
-        if (bodyReject) {
-          bodyReject(new Error('Request aborted'))
-          bodyReject = null
-        }
-        // Stream path
-        if (bodyController && !bodyClosed) {
-          bodyClosed = true
-          try {
-            bodyController.error(new Error('Request aborted'))
-          } catch {
-            /* already closed */
-          }
-        }
-      })
-    }
+      }
+    })
     if (narrowBodyLimit !== null) {
       Object.defineProperty(request, '_bodyLimit', { get: () => bodyLimit, set: narrowBodyLimit })
     }
@@ -934,7 +864,7 @@ export const serve = async ({
         throw new RangeError(`Cannot write response status ${status}: a status line takes an integer from 100 to 999`)
       }
 
-      // No body (e.g. native mode 204), or one the answer must not carry - the stream is not read
+      // No body (e.g. a 204 that fetch() returned), or one the answer must not carry - the stream is not read
       if (!body || bodiless(method, status)) {
         body?.cancel().catch(() => {})
         releaseBody()
@@ -1137,9 +1067,7 @@ export const serve = async ({
       }
       app.close()
       // After the drain: a response built while it runs still gets LightResponse
-      if (!native) {
-        Object.defineProperty(globalThis, 'Response', { value: GlobalResponse, configurable: true })
-      }
+      Object.defineProperty(globalThis, 'Response', { value: GlobalResponse, configurable: true })
     },
   }
 }

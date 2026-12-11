@@ -21,7 +21,7 @@ packages/
   config/        - ConfigModule, ConfigService, validated env via Zod
   serve-static/  - Static file serving (Range, ETag, charset, SPA fallback, dotfile guard)
   node-server/   - Node.js HTTP server
-  uws-server/    - uWebSockets.js HTTP server (optimized + native modes); experimental, versioned on its own outside the changesets fixed group
+  uws-server/    - uWebSockets.js HTTP server; experimental, versioned on its own outside the changesets fixed group
   auth/          - AuthProvider interface, AuthGuard, token extractors
   jwt/           - JwtModule + JwtService (sign/verify via jose)
   rate-limit/    - Fixed-window rate limiting: rateLimit middleware, RateLimitGuard, @RateLimit/@SkipRateLimit, pluggable stores
@@ -227,7 +227,7 @@ Semantics to remember:
 
 ### Connection info: ctx.conn, ctx.ip, trustProxy
 
-`ctx.conn: ConnInfo` (`{ remoteAddress?, remotePort?, family? }`) is the transport-level connection info - lazy, cached per request, always the honest socket address. Sources: adapter-injected `_conn` on the Request (node-server/uws-server/TestApp) or the runtime's second fetch argument (Bun `server.requestIP()`, Deno `info.remoteAddr`); empty object when unknown (e.g. serverless). A request core re-wraps to count a chunked body gets a `_conn` getter that resolves the original (see Body size limits). `ctx.ip` is the client IP: with `new Miia({ trustProxy })` it resolves from trusted proxy headers, otherwise equals `conn.remoteAddress`. `trustProxy` forms: `true` = leftmost `x-forwarded-for` (spoofable if the proxy appends rather than overwrites - prefer your edge's vendor header), `'cf-connecting-ip'` = single trusted header, array = priority order. `TestApp.request(method, path, { ip })` fakes the IP in tests. uws-server gives `remoteAddress` as uWS's text, IPv6 expanded (`0000:...:0001`, not `::1`); in optimized mode a lazy `_conn` getter on the request proxy builds it.
+`ctx.conn: ConnInfo` (`{ remoteAddress?, remotePort?, family? }`) is the transport-level connection info - lazy, cached per request, always the honest socket address. Sources: adapter-injected `_conn` on the Request (node-server/uws-server/TestApp) or the runtime's second fetch argument (Bun `server.requestIP()`, Deno `info.remoteAddr`); empty object when unknown (e.g. serverless). A request core re-wraps to count a chunked body gets a `_conn` getter that resolves the original (see Body size limits). `ctx.ip` is the client IP: with `new Miia({ trustProxy })` it resolves from trusted proxy headers, otherwise equals `conn.remoteAddress`. `trustProxy` forms: `true` = leftmost `x-forwarded-for` (spoofable if the proxy appends rather than overwrites - prefer your edge's vendor header), `'cf-connecting-ip'` = single trusted header, array = priority order. `TestApp.request(method, path, { ip })` fakes the IP in tests. uws-server gives `remoteAddress` as uWS's text, IPv6 expanded (`0000:...:0001`, not `::1`); a lazy `_conn` getter on the request proxy builds it.
 
 ### Response: ResponseBuilder
 
@@ -335,9 +335,7 @@ Swagger routes register themselves with `{ skipGlobalGuards: true, skipGlobalPre
 
 `app.listen(port, hostname?, adapter?)` initializes DI, compiles routes, and starts the server. Auto-detects `Bun.serve()` / `Deno.serve()`; for Node.js/uWebSockets pass adapter: `app.listen(3000, serve)`. Deno closes a keep-alive connection when the response goes out before the request body has fully arrived, and does not say so - a client's or proxy's pool sends its next request into the closed socket; known, not worked around. Deno builds `req.url` from the `Host` header without checking it (`Host: x/admin` turns `GET /public` into `/admin/public`), so a Deno app belongs behind a proxy that checks or rewrites `Host`. `destroy()` closes the server, then runs `onShutdown()` and `onDestroy()` on every singleton in reverse dependency order; a failing hook does not stop the rest. node-server's socket behaviour is tested on Node (`bun run test:node-server`, `*.node.test.ts`), not under Bun's node:http. For serverless, use `app.fetch` directly with lazy init. What each adapter's `close()` waits for, its early 413 and a request body left unread: `packages/node-server/CLAUDE.md`, `packages/uws-server/CLAUDE.md`.
 
-**node-server / uws-server request and response objects:**
-- node-server, and uws-server in its optimized mode (default): a lazy Request proxy and Headers proxy, small bodies (Content-Length ≤ `bufferThreshold`, default 100KB) buffered without a `ReadableStream` or `new Request()`, and a `LightResponse` cache (status/body/headers tuple) instead of a real `Response` for simple responses.
-- uws-server in native mode (`mode: 'native'`): a real `Request` per request.
+**node-server / uws-server request and response objects:** a lazy Request proxy and Headers proxy, small bodies (Content-Length ≤ `bufferThreshold`, default 100KB) buffered without a `ReadableStream` or `new Request()`, and a `LightResponse` cache (status/body/headers tuple) instead of a real `Response` for simple responses.
 
 **Writing the response** (framing, HEAD / 204 / 304, a write that fails) is per adapter: `packages/node-server/CLAUDE.md`, `packages/uws-server/CLAUDE.md`.
 

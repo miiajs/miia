@@ -1011,7 +1011,7 @@ function isNullBodyStatus(status: number): boolean {
 }
 
 /**
- * The body of a returned Response that is not sent, unless it is `keep`. Best effort: in the adapters' optimized mode
+ * The body of a returned Response that is not sent, unless it is `keep`. Best effort: under node-server and uws-server
  * `body` builds the real Response, which can refuse an init the light one took (a `statusText` that is not a ByteString).
  */
 function cancelResponseBody(response: Response, keep?: unknown): void {

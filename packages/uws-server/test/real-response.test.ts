@@ -9,15 +9,14 @@ import { gzipSync } from 'node:zlib'
 import { Miia } from '@miiajs/core'
 import { serve } from '../dist/index.js'
 
-// In optimized mode `Response` is the adapter's LightResponse while a server is up, so what `fetch()` and `clone()`
-// return is a response of the platform's class. The upstream is a node:http server; one it never stops writing to
-// shows whether the body of a passed-on `fetch()` is cancelled.
+// `Response` is the adapter's LightResponse while a server is up, so what `fetch()` and `clone()` return is a response
+// of the platform's class. The upstream is a node:http server; one it never stops writing to shows whether the body of
+// a passed-on `fetch()` is cancelled.
 
 // The platform's class, before any serve() replaces the global
 const Real = globalThis.Response
 
 type Handle = Awaited<ReturnType<typeof serve>>
-type Mode = 'optimized' | 'native'
 
 const handles = new Set<Handle>()
 const apps = new Set<Miia>()
@@ -93,10 +92,7 @@ async function startUpstream(): Promise<Upstream> {
   return { url: `http://127.0.0.1:${port}`, endless }
 }
 
-async function startApp(
-  setup: (app: Miia) => void,
-  mode: Mode = 'optimized',
-): Promise<{ port: number; errors: string[] }> {
+async function startApp(setup: (app: Miia) => void): Promise<{ port: number; errors: string[] }> {
   const app = new Miia({ logger: false, shutdownHooks: false })
   setup(app)
   const port = await freePort()
@@ -106,7 +102,7 @@ async function startApp(
       errors.push(`${message}: ${trace}`)
     },
   }
-  await app.listen(port, '127.0.0.1', (options) => serve({ ...options, mode, logger }))
+  await app.listen(port, '127.0.0.1', (options) => serve({ ...options, logger }))
   apps.add(app)
   return { port, errors }
 }
@@ -170,7 +166,7 @@ function isComplete(received: string): boolean {
   return false
 }
 
-describe('optimized mode: a response of the platform class returned through core', () => {
+describe('a response of the platform class returned through core', () => {
   it('fetch(): the upstream status, headers, both Set-Cookie lines and body', async () => {
     const upstream = await startUpstream()
     const { port } = await startApp((app) => app.addRoute('GET', '/proxy', () => fetch(`${upstream.url}/plain`)))
@@ -249,7 +245,7 @@ describe('optimized mode: a response of the platform class returned through core
   })
 })
 
-describe('optimized mode: instanceof Response', () => {
+describe('instanceof Response', () => {
   it('holds for the platform responses and the adapter ones, not for anything else, until close()', async () => {
     const port = await freePort()
     const handle = await serve({ port, hostname: '127.0.0.1', fetch: () => new Response('served') })
@@ -294,7 +290,7 @@ describe('optimized mode: instanceof Response', () => {
   })
 })
 
-describe('optimized mode: Response.json() and a null body as the platform has them', () => {
+describe('Response.json() and a null body as the platform has them', () => {
   it('Response.json() keeps a Content-Type the caller set, and it goes out with it', async () => {
     const port = await freePort()
     const handle = await serve({
@@ -363,30 +359,24 @@ describe('optimized mode: Response.json() and a null body as the platform has th
 })
 
 describe('a status uws-server cannot write', () => {
-  const cases: [Mode, string, () => Response][] = [
-    ['native', 'Response.error()', () => Response.error()],
-    ['optimized', 'Response.error() of the platform class', () => Real.error()],
-  ]
-  for (const [mode, name, respond] of cases) {
-    it(`${mode} mode, ${name}: the adapter's 500, logged, and the connection carries on`, async () => {
-      const { port, errors } = await startApp((app) => {
-        app.addRoute('GET', '/error', respond)
-        app.addRoute('GET', '/next', () => ({ next: true }))
-      }, mode)
-      const { received } = await exchange(port, ['/error', '/next'], /\{"next":true\}/)
-      assert.deepEqual(
-        {
-          statuses: [...received.matchAll(/HTTP\/1\.1 (\d+)/g)].map((match) => Number(match[1])),
-          error: received.includes('"statusCode":500'),
-          next: received.includes('{"next":true}'),
-        },
-        { statuses: [500, 200], error: true, next: true },
-        received,
-      )
-      assert.equal(errors.length, 1, errors.join('\n'))
-      assert.match(errors[0], /status 0\b/)
+  it("Response.error() of the platform class: the adapter's 500, logged, and the connection carries on", async () => {
+    const { port, errors } = await startApp((app) => {
+      app.addRoute('GET', '/error', () => Real.error())
+      app.addRoute('GET', '/next', () => ({ next: true }))
     })
-  }
+    const { received } = await exchange(port, ['/error', '/next'], /\{"next":true\}/)
+    assert.deepEqual(
+      {
+        statuses: [...received.matchAll(/HTTP\/1\.1 (\d+)/g)].map((match) => Number(match[1])),
+        error: received.includes('"statusCode":500'),
+        next: received.includes('{"next":true}'),
+      },
+      { statuses: [500, 200], error: true, next: true },
+      received,
+    )
+    assert.equal(errors.length, 1, errors.join('\n'))
+    assert.match(errors[0], /status 0\b/)
+  })
 
   it('a response object with a status out of range: the 500, and its body stream cancelled', async () => {
     let cancelled = false

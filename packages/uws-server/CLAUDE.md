@@ -1,16 +1,12 @@
 # @miiajs/uws-server - implementation notes
 
-## Optimized mode (default)
+## Request and response objects
 
 - Lazy Request proxy (`Object.create`, hot-path getters for method/url)
 - Lightweight Headers proxy (linear scan over pairs, no `new Headers()`)
 - Body buffering for small POST bodies (Content-Length ≤ `bufferThreshold`, default 100KB): `Promise<Uint8Array>` decoded straight into `text()` (core's `ctx.json()` reads through it; the adapter's own `json()` shortcut serves only direct `ctx.req.json()` calls), bypasses ReadableStream + `new Request()`. Large/chunked bodies fall back to streaming - on uws-server that stream pauses the socket once it queues past `bodyHighWaterMark` (`serve()` option, default 256KB) and resumes as the handler drains. Ending the response there also **errors** an unread request body, so a body read that was started and never awaited (an unawaited `ctx.json()`) rejects instead of resolving.
-- LightResponse cache (status/body/headers tuple, no real Response created for simple responses); `Symbol.hasInstance` on `LightResponse` makes `instanceof Response` true for a real `Response` too (`fetch()`, `clone()`), which has no tuple and goes out through the uncached path, as in native mode
+- LightResponse cache (status/body/headers tuple, no real Response created for simple responses); `Symbol.hasInstance` on `LightResponse` makes `instanceof Response` true for a real `Response` too (`fetch()`, `clone()`), which has no tuple and goes out through the uncached path
 - Sync listener: a `Response` that `fetch` returns synchronously is written without a Promise - core returns one for a 404 or a matched route with no global middleware, no route pipeline (guards, middleware, schemas) and a synchronous handler
-
-## Native mode
-
-Native mode (`mode: 'native'`) builds a real `Request` per request: the URL from the request target and a `Host` that is `host[:port]` / `[IPv6]:port` (`PLAIN_HOST`; anything else gives `localhost`, an empty one the listen address), so the Host can never move the path the way `Host: x/admin` would. A request `new Request()` refuses is answered by the adapter without reaching the app - `TRACE`/`TRACK`/`CONNECT` (forbidden by fetch, handed to the app by Bun, Deno and optimized mode) get 501, anything else (a method that is not a token) 400.
 
 ## `close()`
 

@@ -494,41 +494,38 @@ describe('uws-server', () => {
 
   describe('a Date header on the response', () => {
     const DATE = 'Thu, 01 Jan 2026 00:00:00 GMT'
-    for (const mode of ['optimized', 'native'] as const) {
-      it(`should go out as the one Date line uWS writes (${mode} mode)`, async () => {
-        const port = nextPort++
-        server = await serve({
-          port,
-          mode,
-          fetch: (req) => {
-            const headers = { date: DATE }
-            if (new URL(req.url).pathname === '/stream') {
-              const body = new ReadableStream<Uint8Array>({
-                start(controller) {
-                  controller.enqueue(new TextEncoder().encode('streamed'))
-                  controller.close()
-                },
-              })
-              return new Response(body, { headers })
-            }
-            return new Response('text', { headers })
-          },
-        })
-
-        const cases: [string, RegExp][] = [
-          ['GET /text', /(\r\n\r\ntext|\r\n0\r\n\r\n)$/],
-          ['GET /stream', /\r\n0\r\n\r\n$/],
-          ['HEAD /text', /\r\n\r\n$/],
-        ]
-        for (const [line, until] of cases) {
-          const received = await exchange(port, `${line} HTTP/1.1\r\nHost: localhost\r\n\r\n`, until)
-          const [head] = splitHead(received)
-          const dates = head.split('\r\n').filter((header) => header.startsWith('date:'))
-          assert.equal(dates.length, 1, `${line}: ${head}`)
-          assert.notEqual(dates[0], `date: ${DATE.toLowerCase()}`, line)
-        }
+    it('should go out as the one Date line uWS writes', async () => {
+      const port = nextPort++
+      server = await serve({
+        port,
+        fetch: (req) => {
+          const headers = { date: DATE }
+          if (new URL(req.url).pathname === '/stream') {
+            const body = new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('streamed'))
+                controller.close()
+              },
+            })
+            return new Response(body, { headers })
+          }
+          return new Response('text', { headers })
+        },
       })
-    }
+
+      const cases: [string, RegExp][] = [
+        ['GET /text', /\r\n\r\ntext$/],
+        ['GET /stream', /\r\n0\r\n\r\n$/],
+        ['HEAD /text', /\r\n\r\n$/],
+      ]
+      for (const [line, until] of cases) {
+        const received = await exchange(port, `${line} HTTP/1.1\r\nHost: localhost\r\n\r\n`, until)
+        const [head] = splitHead(received)
+        const dates = head.split('\r\n').filter((header) => header.startsWith('date:'))
+        assert.equal(dates.length, 1, `${line}: ${head}`)
+        assert.notEqual(dates[0], `date: ${DATE.toLowerCase()}`, line)
+      }
+    })
   })
 
   // ── LightResponse static methods ──────────────────────────
@@ -801,138 +798,68 @@ describe('uws-server', () => {
       socket.destroy()
     }
 
-    for (const mode of ['optimized', 'native'] as const) {
-      it(`should cancel a stream body (${mode} mode)`, async () => {
-        const port = nextPort++
-        let started = false
-        let cancelled = 0
-        server = await serve({
-          port,
-          mode,
-          fetch: async () => {
-            started = true
-            await sleep(200)
-            const body = new ReadableStream<Uint8Array>({
-              pull(controller) {
-                controller.enqueue(new Uint8Array(8))
-              },
-              cancel() {
-                cancelled++
-              },
-            })
-            return new Response(body)
-          },
-        })
-
-        await leaveEarly(port, () => started)
-        const since = Date.now()
-        while (cancelled === 0 && Date.now() - since < 1000) await sleep(5)
-        assert.equal(cancelled, 1)
-      })
-
-      it(`should drop an in-memory body and answer the next request (${mode} mode)`, async () => {
-        const port = nextPort++
-        let started = false
-        let returned = false
-        let bodyRead = false
-        const errors: string[] = []
-        server = await serve({
-          port,
-          mode,
-          logger: { error: (message: string) => errors.push(message) },
-          fetch: async (req) => {
-            if (new URL(req.url).pathname === '/next') return new Response('next')
-            started = true
-            await sleep(200)
-            const response = new Response('late')
-            if (mode === 'optimized') {
-              // Over the class getter: a cached body is dropped without its real Response being built
-              Object.defineProperty(response, 'body', {
-                get() {
-                  bodyRead = true
-                  return null
-                },
-              })
-            }
-            returned = true
-            return response
-          },
-        })
-
-        await leaveEarly(port, () => started)
-        const since = Date.now()
-        while (!returned && Date.now() - since < 1000) await sleep(5)
-        await sleep(20)
-        const res = await request(`http://localhost:${port}/next`)
-        assert.deepEqual(
-          { returned, status: res.status, body: res.body, bodyRead, errors },
-          { returned: true, status: 200, body: 'next', bodyRead: false, errors: [] },
-        )
-      })
-    }
-  })
-
-  // ── Native mode ───────────────────────────────────────────
-
-  describe('native mode', () => {
-    it('should handle GET in native mode', async () => {
+    it('should cancel a stream body', async () => {
       const port = nextPort++
+      let started = false
+      let cancelled = 0
       server = await serve({
         port,
-        mode: 'native',
-        fetch: (req) => {
-          const url = new URL(req.url)
-          return new Response(JSON.stringify({ path: url.pathname, method: req.method }), {
-            headers: { 'Content-Type': 'application/json' },
+        fetch: async () => {
+          started = true
+          await sleep(200)
+          const body = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              controller.enqueue(new Uint8Array(8))
+            },
+            cancel() {
+              cancelled++
+            },
           })
+          return new Response(body)
         },
       })
 
-      const res = await request(`http://localhost:${port}/native`)
-      assert.equal(res.status, 200)
-      const body = JSON.parse(res.body)
-      assert.equal(body.path, '/native')
-      assert.equal(body.method, 'GET')
+      await leaveEarly(port, () => started)
+      const since = Date.now()
+      while (cancelled === 0 && Date.now() - since < 1000) await sleep(5)
+      assert.equal(cancelled, 1)
     })
 
-    it('should handle POST with body in native mode', async () => {
+    it('should drop an in-memory body and answer the next request', async () => {
       const port = nextPort++
+      let started = false
+      let returned = false
+      let bodyRead = false
+      const errors: string[] = []
       server = await serve({
         port,
-        mode: 'native',
+        logger: { error: (message: string) => errors.push(message) },
         fetch: async (req) => {
-          const body = await req.json()
-          return new Response(JSON.stringify({ received: body }), {
-            headers: { 'Content-Type': 'application/json' },
+          if (new URL(req.url).pathname === '/next') return new Response('next')
+          started = true
+          await sleep(200)
+          const response = new Response('late')
+          // Over the class getter: a cached body is dropped without its real Response being built
+          Object.defineProperty(response, 'body', {
+            get() {
+              bodyRead = true
+              return null
+            },
           })
+          returned = true
+          return response
         },
       })
 
-      const res = await request(`http://localhost:${port}/data`, {
-        method: 'POST',
-        body: JSON.stringify({ mode: 'native' }),
-        headers: { 'Content-Type': 'application/json' },
-      })
-      assert.equal(res.status, 200)
-      assert.deepEqual(JSON.parse(res.body).received, { mode: 'native' })
-    })
-
-    it('should forward response headers in native mode', async () => {
-      const port = nextPort++
-      server = await serve({
-        port,
-        mode: 'native',
-        fetch: () =>
-          new Response('ok', {
-            status: 201,
-            headers: { 'X-Native': 'yes', 'Content-Type': 'text/plain' },
-          }),
-      })
-
-      const res = await request(`http://localhost:${port}/headers`)
-      assert.equal(res.status, 201)
-      assert.equal(res.headers['x-native'], 'yes')
-      assert.equal(res.body, 'ok')
+      await leaveEarly(port, () => started)
+      const since = Date.now()
+      while (!returned && Date.now() - since < 1000) await sleep(5)
+      await sleep(20)
+      const res = await request(`http://localhost:${port}/next`)
+      assert.deepEqual(
+        { returned, status: res.status, body: res.body, bodyRead, errors },
+        { returned: true, status: 200, body: 'next', bodyRead: false, errors: [] },
+      )
     })
   })
 
@@ -964,7 +891,7 @@ describe('uws-server', () => {
   // ── Lifecycle ─────────────────────────────────────────────
 
   describe('lifecycle', () => {
-    it('should restore globalThis.Response after close in optimized mode', async () => {
+    it('should restore globalThis.Response after close', async () => {
       const Original = globalThis.Response
       const port = nextPort++
       server = await serve({
@@ -1085,204 +1012,156 @@ describe('uws-server', () => {
       assert.equal(res.status, 413)
     })
 
-    it('should reject oversized Content-Length in native mode', async () => {
+    it('should reach a catching middleware of Miia as PayloadTooLargeException', async () => {
       const port = nextPort++
-      let handlerCalled = false
-      server = await serve({
-        port,
-        mode: 'native',
-        maxBodySize: 1000,
-        fetch: () => {
-          handlerCalled = true
-          return new Response('ok')
-        },
-      })
-
-      const res = await request(`http://localhost:${port}/upload`, {
-        method: 'POST',
-        body: 'small',
-        headers: { 'content-length': '5000' },
-      })
-      assert.equal(res.status, 413)
-      assert.equal(handlerCalled, false)
-    })
-
-    it('should error chunked bodies past the cap in native mode', async () => {
-      const port = nextPort++
-      server = await serve({
-        port,
-        mode: 'native',
-        maxBodySize: 100,
-        fetch: async (req) => {
-          try {
-            await req.text()
-            return new Response('should not get here', { status: 500 })
-          } catch (e) {
-            return new Response((e as Error).name, { status: 413 })
-          }
-        },
-      })
-
-      const res = await request(`http://localhost:${port}/upload`, {
-        method: 'POST',
-        body: 'x'.repeat(500),
-      })
-      assert.equal(res.status, 413)
-      assert.equal(res.body, 'PayloadTooLargeError')
-    })
-
-    for (const mode of ['optimized', 'native'] as const) {
-      it(`should reach a catching middleware of Miia as PayloadTooLargeException (${mode} mode)`, async () => {
-        const port = nextPort++
-        let observed: unknown
-        const app = new Miia({ logger: false, shutdownHooks: false, maxBodySize: 100 })
-        app.use(async (_ctx, next) => {
-          try {
-            await next()
-          } catch (error) {
-            observed = error
-            throw error
-          }
-        })
-        app.addRoute('POST', '/upload', (ctx) => ctx.text())
-        await app.listen(port, '127.0.0.1', (options) => serve({ ...options, mode }))
+      let observed: unknown
+      const app = new Miia({ logger: false, shutdownHooks: false, maxBodySize: 100 })
+      app.use(async (_ctx, next) => {
         try {
-          const res = await request(`http://127.0.0.1:${port}/upload`, { method: 'POST', body: 'x'.repeat(500) })
-          assert.equal(res.status, 413)
-          assert.ok(observed instanceof PayloadTooLargeException, `observed ${String(observed)}`)
+          await next()
+        } catch (error) {
+          observed = error
+          throw error
+        }
+      })
+      app.addRoute('POST', '/upload', (ctx) => ctx.text())
+      await app.listen(port, '127.0.0.1', serve)
+      try {
+        const res = await request(`http://127.0.0.1:${port}/upload`, { method: 'POST', body: 'x'.repeat(500) })
+        assert.equal(res.status, 413)
+        assert.ok(observed instanceof PayloadTooLargeException, `observed ${String(observed)}`)
+      } finally {
+        await app.destroy()
+      }
+    })
+
+    describe('a route limit below the ceiling', () => {
+      /** A route limited to 1000 bytes next to one that lifts the ceiling to 1 MiB. */
+      async function listen(maxBodySize: number | false, before?: () => Promise<void>) {
+        const port = nextPort++
+        const app = new Miia({ logger: false, shutdownHooks: false, maxBodySize })
+        if (before) {
+          app.use(async (_ctx, next) => {
+            await before()
+            await next()
+          })
+        }
+        app.addRoute('POST', '/small', async (ctx) => ({ len: (await ctx.text()).length }), { bodyLimit: 1000 })
+        app.addRoute('POST', '/big', async (ctx) => ({ len: (await ctx.text()).length }), { bodyLimit: 1_048_576 })
+        await app.listen(port, '127.0.0.1', serve)
+        return { app, port }
+      }
+
+      it('should answer a chunked body over the route limit with 413', { timeout: 5000 }, async () => {
+        const { app, port } = await listen(1000)
+        try {
+          const over = await request(`http://127.0.0.1:${port}/small`, { method: 'POST', body: 'x'.repeat(5000) })
+          assert.equal(over.status, 413)
+          assert.equal(JSON.parse(over.body).message, 'Request body exceeded 1000 byte limit')
+          const big = await request(`http://127.0.0.1:${port}/big`, { method: 'POST', body: 'x'.repeat(5000) })
+          assert.equal(big.status, 200)
+          assert.deepEqual(JSON.parse(big.body), { len: 5000 })
         } finally {
           await app.destroy()
         }
       })
 
-      describe(`a route limit below the ceiling (${mode} mode)`, () => {
-        /** A route limited to 1000 bytes next to one that lifts the ceiling to 1 MiB. */
-        async function listen(maxBodySize: number | false, before?: () => Promise<void>) {
-          const port = nextPort++
-          const app = new Miia({ logger: false, shutdownHooks: false, maxBodySize })
-          if (before) {
-            app.use(async (_ctx, next) => {
-              await before()
-              await next()
-            })
-          }
-          app.addRoute('POST', '/small', async (ctx) => ({ len: (await ctx.text()).length }), { bodyLimit: 1000 })
-          app.addRoute('POST', '/big', async (ctx) => ({ len: (await ctx.text()).length }), { bodyLimit: 1_048_576 })
-          await app.listen(port, '127.0.0.1', (options) => serve({ ...options, mode }))
-          return { app, port }
+      it('should deliver a chunked body under the route limit', { timeout: 5000 }, async () => {
+        const { app, port } = await listen(1000)
+        try {
+          const res = await request(`http://127.0.0.1:${port}/small`, { method: 'POST', body: 'x'.repeat(900) })
+          assert.equal(res.status, 200)
+          assert.deepEqual(JSON.parse(res.body), { len: 900 })
+        } finally {
+          await app.destroy()
         }
-
-        it('should answer a chunked body over the route limit with 413', { timeout: 5000 }, async () => {
-          const { app, port } = await listen(1000)
-          try {
-            const over = await request(`http://127.0.0.1:${port}/small`, { method: 'POST', body: 'x'.repeat(5000) })
-            assert.equal(over.status, 413)
-            assert.equal(JSON.parse(over.body).message, 'Request body exceeded 1000 byte limit')
-            const big = await request(`http://127.0.0.1:${port}/big`, { method: 'POST', body: 'x'.repeat(5000) })
-            assert.equal(big.status, 200)
-            assert.deepEqual(JSON.parse(big.body), { len: 5000 })
-          } finally {
-            await app.destroy()
-          }
-        })
-
-        it('should deliver a chunked body under the route limit', { timeout: 5000 }, async () => {
-          const { app, port } = await listen(1000)
-          try {
-            const res = await request(`http://127.0.0.1:${port}/small`, { method: 'POST', body: 'x'.repeat(900) })
-            assert.equal(res.status, 200)
-            assert.deepEqual(JSON.parse(res.body), { len: 900 })
-          } finally {
-            await app.destroy()
-          }
-        })
-
-        it('should hold a route limit when maxBodySize is false', { timeout: 5000 }, async () => {
-          const { app, port } = await listen(false)
-          try {
-            const res = await request(`http://127.0.0.1:${port}/small`, { method: 'POST', body: 'x'.repeat(5000) })
-            assert.equal(res.status, 413)
-            assert.equal(JSON.parse(res.body).message, 'Request body exceeded 1000 byte limit')
-          } finally {
-            await app.destroy()
-          }
-        })
-
-        it('should count the bytes that arrived before routing narrowed the limit', { timeout: 5000 }, async () => {
-          let release = () => {}
-          const routed = new Promise<void>((resolve) => {
-            release = resolve
-          })
-          // No ceiling: the slot starts empty, and only the route's limit counts
-          const { app, port } = await listen(false, () => routed)
-          const { socket, readResponse } = await connectRaw(port)
-          try {
-            socket.write(
-              'POST /small HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n' +
-                `320\r\n${'a'.repeat(800)}\r\n`,
-            )
-            await sleep(50)
-            release()
-            await sleep(50)
-            socket.write(`320\r\n${'b'.repeat(800)}\r\n0\r\n\r\n`)
-            const res = await readResponse()
-            assert.equal(res.status, 413)
-            assert.equal(JSON.parse(res.body).message, 'Request body exceeded 1000 byte limit')
-          } finally {
-            socket.destroy()
-            await app.destroy()
-          }
-        })
-
-        it('should hold the route limit for a body that arrived whole before routing', { timeout: 5000 }, async () => {
-          let release = () => {}
-          const routed = new Promise<void>((resolve) => {
-            release = resolve
-          })
-          const { app, port } = await listen(1_048_576, () => routed)
-          const { socket, readResponse } = await connectRaw(port)
-          try {
-            socket.write(
-              'POST /small HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n' +
-                `7d0\r\n${'a'.repeat(2000)}\r\n0\r\n\r\n`,
-            )
-            await sleep(50)
-            release()
-            const res = await readResponse()
-            assert.equal(res.status, 413)
-            assert.equal(JSON.parse(res.body).message, 'Request body exceeded 1000 byte limit')
-          } finally {
-            socket.destroy()
-            await app.destroy()
-          }
-        })
-
-        it('should deliver a body under the route limit that arrived whole before routing', {
-          timeout: 5000,
-        }, async () => {
-          let release = () => {}
-          const routed = new Promise<void>((resolve) => {
-            release = resolve
-          })
-          const { app, port } = await listen(1_048_576, () => routed)
-          const { socket, readResponse } = await connectRaw(port)
-          try {
-            socket.write(
-              'POST /small HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n' +
-                `320\r\n${'a'.repeat(800)}\r\n0\r\n\r\n`,
-            )
-            await sleep(50)
-            release()
-            const res = await readResponse()
-            assert.equal(res.status, 200)
-            assert.deepEqual(JSON.parse(res.body), { len: 800 })
-          } finally {
-            socket.destroy()
-            await app.destroy()
-          }
-        })
       })
-    }
+
+      it('should hold a route limit when maxBodySize is false', { timeout: 5000 }, async () => {
+        const { app, port } = await listen(false)
+        try {
+          const res = await request(`http://127.0.0.1:${port}/small`, { method: 'POST', body: 'x'.repeat(5000) })
+          assert.equal(res.status, 413)
+          assert.equal(JSON.parse(res.body).message, 'Request body exceeded 1000 byte limit')
+        } finally {
+          await app.destroy()
+        }
+      })
+
+      it('should count the bytes that arrived before routing narrowed the limit', { timeout: 5000 }, async () => {
+        let release = () => {}
+        const routed = new Promise<void>((resolve) => {
+          release = resolve
+        })
+        // No ceiling: the slot starts empty, and only the route's limit counts
+        const { app, port } = await listen(false, () => routed)
+        const { socket, readResponse } = await connectRaw(port)
+        try {
+          socket.write(
+            'POST /small HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n' +
+              `320\r\n${'a'.repeat(800)}\r\n`,
+          )
+          await sleep(50)
+          release()
+          await sleep(50)
+          socket.write(`320\r\n${'b'.repeat(800)}\r\n0\r\n\r\n`)
+          const res = await readResponse()
+          assert.equal(res.status, 413)
+          assert.equal(JSON.parse(res.body).message, 'Request body exceeded 1000 byte limit')
+        } finally {
+          socket.destroy()
+          await app.destroy()
+        }
+      })
+
+      it('should hold the route limit for a body that arrived whole before routing', { timeout: 5000 }, async () => {
+        let release = () => {}
+        const routed = new Promise<void>((resolve) => {
+          release = resolve
+        })
+        const { app, port } = await listen(1_048_576, () => routed)
+        const { socket, readResponse } = await connectRaw(port)
+        try {
+          socket.write(
+            'POST /small HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n' +
+              `7d0\r\n${'a'.repeat(2000)}\r\n0\r\n\r\n`,
+          )
+          await sleep(50)
+          release()
+          const res = await readResponse()
+          assert.equal(res.status, 413)
+          assert.equal(JSON.parse(res.body).message, 'Request body exceeded 1000 byte limit')
+        } finally {
+          socket.destroy()
+          await app.destroy()
+        }
+      })
+
+      it('should deliver a body under the route limit that arrived whole before routing', {
+        timeout: 5000,
+      }, async () => {
+        let release = () => {}
+        const routed = new Promise<void>((resolve) => {
+          release = resolve
+        })
+        const { app, port } = await listen(1_048_576, () => routed)
+        const { socket, readResponse } = await connectRaw(port)
+        try {
+          socket.write(
+            'POST /small HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n' +
+              `320\r\n${'a'.repeat(800)}\r\n0\r\n\r\n`,
+          )
+          await sleep(50)
+          release()
+          const res = await readResponse()
+          assert.equal(res.status, 200)
+          assert.deepEqual(JSON.parse(res.body), { len: 800 })
+        } finally {
+          socket.destroy()
+          await app.destroy()
+        }
+      })
+    })
   })
 
   // ── Connection info ───────────────────────────────────────
@@ -1295,26 +1174,10 @@ describe('uws-server', () => {
     const looksLikeLoopback = (addr: string) =>
       typeof addr === 'string' && (addr === '127.0.0.1' || addr.includes(':') || /\.\d+$/.test(addr))
 
-    it('should expose _conn in optimized mode', async () => {
+    it('should expose _conn', async () => {
       const port = nextPort++
       server = await serve({
         port,
-        fetch: (req) => Response.json((req as any)._conn),
-      })
-
-      const res = await request(`http://localhost:${port}/conn`)
-      assert.equal(res.status, 200)
-      const conn = JSON.parse(res.body)
-      assert.ok(looksLikeLoopback(conn.remoteAddress), `unexpected remoteAddress: ${conn.remoteAddress}`)
-      assert.equal(conn.family, conn.remoteAddress.includes(':') ? 'IPv6' : 'IPv4')
-      assert.ok(typeof conn.remotePort === 'number' && conn.remotePort > 0, `unexpected remotePort: ${conn.remotePort}`)
-    })
-
-    it('should expose _conn in native mode', async () => {
-      const port = nextPort++
-      server = await serve({
-        port,
-        mode: 'native',
         fetch: (req) => Response.json((req as any)._conn),
       })
 
