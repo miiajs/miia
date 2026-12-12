@@ -206,16 +206,10 @@ export interface ListenInfo {
   fetch: (req: Request) => Response | Promise<Response>
   logger?: LoggerService
   /**
-   * Adapter-level body cap computed by Miia: max(app `maxBodySize`, all
-   * `@BodyLimit` values), or `false` when limits are disabled. Adapters fall
-   * back to their own 1 MiB default when undefined (standalone serve() usage).
-   *
-   * It is a ceiling, not the last word: for a body with no valid declared
-   * length, core narrows the request's `_bodyLimit` (null for no cap) to the
-   * matched route's own limit once routing has happened, and never widens what
-   * the adapter already set. An adapter that owns the body stream puts the slot
-   * on every such request, under `false` too; a real `Request` without one has
-   * its body wrapped in core's own counter instead.
+   * The adapter's body cap, max(app `maxBodySize`, all `@BodyLimit` values), or `false` when limits are disabled;
+   * undefined for a standalone `serve()`, which keeps its own 1 MiB default. For a body with no valid declared length
+   * core narrows the request's `_bodyLimit` slot (null for no cap) to the route's limit, so an adapter that owns the
+   * body stream puts the slot on every such request, under `false` too.
    */
   maxBodySize?: number | false
 }

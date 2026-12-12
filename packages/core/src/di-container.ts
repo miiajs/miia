@@ -362,16 +362,7 @@ export class Container {
     await this.runHooks(this.hookOrder!, 'onInit')
   }
 
-  /**
-   * Phase 3 of init: invoke onReady() on all singletons that define it.
-   * Called by Miia.doInit() after initAll() and compilePipelines().
-   *
-   * Guarantees:
-   * - By the time any onReady() runs, all onInit() hooks have completed.
-   * - Same order as onInit(): a provider's hook runs after the hooks of the singletons it
-   *   resolved while being constructed or lists in `deps`; otherwise registration order.
-   * - An instance registered under several tokens gets the hook once.
-   */
+  /** Phase 3 of init: onReady() on every singleton, after every onInit() and in the same order, once per instance. */
   async bootstrapAll(): Promise<void> {
     await this.runHooks(this.hookOrder ?? this.lifecycleOrder(false), 'onReady')
   }
@@ -564,7 +555,7 @@ export class Container {
     return lines.join('\n')
   }
 
-  /** Checks `frame` against module boundaries, then instantiates; S4 is checked from `frame` too. */
+  /** Checks `frame` against module boundaries, then instantiates; the request-scope rule is checked from it too. */
   private resolveFor(frame: Frame, token: AnyToken, optional: boolean): unknown {
     const entry = this.registry.get(token) ?? this.missing(token, optional, frame)
     if (entry === null) return null
@@ -630,7 +621,7 @@ export class Container {
     this.violations.push(violation)
   }
 
-  /** `requester` is who asks for `token`: S4 is checked from it. */
+  /** `requester` asks for `token`; a request-scoped `token` is refused to a requester that is not request-scoped. */
   private instantiate(token: AnyToken, entry: ContainerEntry, requester: Frame | undefined): unknown {
     if (entry.scope === 'singleton' && entry.instance !== undefined) {
       if (this.stack.length > 0) this.recordEdge(token)

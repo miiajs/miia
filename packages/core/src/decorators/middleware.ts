@@ -58,12 +58,8 @@ export const SkipGuard = createDecorator<[first: Guard | Function, ...rest: (Gua
  * Sets the max request body size in bytes for a route (method) or all routes
  * of a controller (class). Method-level overrides class-level, which overrides
  * the app-wide `maxBodySize` option. A declared Content-Length above the limit
- * yields a 413 PayloadTooLargeException before the handler runs.
- *
- * A chunked body (no Content-Length) has nothing to check up front, so the
- * limit is counted as the bytes arrive, after routing: by the adapter that
- * owns the body stream, or by a counter core wraps around the body of a
- * runtime's own `Request` - Bun, Deno, `app.fetch`.
+ * yields a 413 PayloadTooLargeException before the handler runs; a chunked body
+ * is counted against it as the bytes arrive.
  */
 export const BodyLimit = createDecorator<[bytes: number]>((context, bytes) => {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {

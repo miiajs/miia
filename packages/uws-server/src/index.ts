@@ -1,52 +1,26 @@
 import type { HttpResponse, us_listen_socket } from 'uWebSockets.js'
 
 /**
- * @miiajs/uws-server - uWebSockets.js HTTP server for Web API frameworks.
+ * @miiajs/uws-server - a uWebSockets.js server for a fetch handler (`app.listen(port, serve)`). uWebSockets.js
+ * comes as a dependency, from its GitHub tag (the official build is not on npm).
  *
- * `uWebSockets.js` comes as a dependency of this package, from its GitHub
- * tag (the official build is not published on npm), so nothing needs to be
- * installed next to it.
+ * - uWS's HttpRequest is valid only synchronously: method, url and headers are read before any async gap, into a
+ *   lazy Request proxy that builds the real Request only when asked for one.
+ * - A body with Content-Length <= `bufferThreshold` is collected natively (`res.collectBody()`); a larger or chunked
+ *   one is bridged from `res.onData()` to a ReadableStream that pauses the socket past `bodyHighWaterMark` and
+ *   resumes it from `pull()`, so the client uploads at the handler's pace.
+ * - LightResponse in place of `globalThis.Response` keeps a string, null or Uint8Array body as a tuple, so the
+ *   response of a synchronous handler goes out in one cork with no Promise. `instanceof Response` holds for a real one.
+ * - After `res.onAborted()` any call on `res` is undefined behaviour: every cork / write / end checks `aborted`.
+ * - Ending the response errors an unread request body, so a read started and never awaited rejects.
  *
- * Usage:
- *   import { serve } from '@miiajs/uws-server';
- *   serve({ fetch: app.fetch, port: 3000 });
+ * The `_bodyLimit` slot: a request with a body and no valid Content-Length carries the cap its stream is held to,
+ * `maxBodySize` or null for none. @miiajs/core narrows it to the matched route's limit after routing. The slot is an
+ * accessor whose write is checked against the bytes already received: a body that arrived whole before routing sits
+ * in the stream's queue past the count. Past it the stream errors with an Error named 'PayloadTooLargeError' (this
+ * package does not depend on core), which core answers with a 413.
  *
- * ## Architecture
- *
- * uWS HttpRequest is only valid synchronously - method, url, and headers
- * must be read before any async gap. Small bodies are accumulated natively
- * in C++ via res.collectBody(). Large bodies arrive via res.onData() and
- * are bridged to a ReadableStream for true streaming: once the stream's
- * queue passes bodyHighWaterMark the socket is paused with res.pause() and
- * resumed from the stream's pull(), so the client uploads at the handler's
- * pace instead of filling memory.
- *
- * ## Request and Response
- *
- * Lazy Request proxy, LightResponse CACHE, sync handler path, lazy
- * AbortController. For simple responses (string/null/Uint8Array), the
- * entire request-response cycle is fully synchronous - zero Promises, one
- * cork, one syscall. `instanceof Response` holds for LightResponse and for
- * the platform's own (`fetch()`, `clone()`), which go out through the
- * uncached path.
- *
- * After res.onAborted() fires, calling any method on res is undefined
- * behavior - every res.cork/write/end call is guarded by an `aborted` flag.
- *
- * ## Known Limitations
- *
- * - Body can only be consumed once (matches Web API spec).
- * - Ending the response disposes an unread request body - the stream is
- *   errored, so a body read that was started and never awaited rejects.
- * - The real Request is built on `req.url` as it is: under a Host that makes
- *   no URL (`x:99999`, `[::1`), a request that needs one (a streamed body,
- *   blob(), formData(), clone()) ends in a 500.
- * - req.clone() after a buffered body was read returns a request that holds
- *   the body again, where a real Request throws.
- * - clone() returns a GlobalResponse, not LightResponse - `instanceof
- *   Response` holds for it, its `constructor` is not the global `Response`.
- * - Multiple serve instances: second close() restores GlobalResponse,
- *   which may break a still-running first instance.
+ * Two serve() instances share `globalThis.Response`: the second close() restores it under the first.
  */
 
 // ─── Symbols ─────────────────────────────────────────────────
@@ -752,12 +726,11 @@ export const serve = async ({
     // ── 4. Response helpers (close over res, aborted) ────────
 
     // A socket paused for backpressure must not stay paused once the response is
-    // out - the keep-alive connection wedges (measured). Ending with uWS's
-    // closeConnection flag is not the answer either: it races the response onto
-    // the wire and loses it about a third of the time (measured). Dispose of the
-    // body and resume instead, so onData's bodyClosed early-return drops the
-    // remainder. The body still reaches its end, so the connection stays reusable
-    // and needs no Connection: close.
+    // out - the keep-alive connection wedges. Ending with uWS's closeConnection
+    // flag is not the answer either: it races the response onto the wire and can
+    // lose it. Dispose of the body and resume instead, so onData's bodyClosed
+    // early-return drops the remainder. The body still reaches its end, so the
+    // connection stays reusable and needs no Connection: close.
     const releaseBody = () => {
       responseEnded = true
       if (bodyController && !bodyClosed) {

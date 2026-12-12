@@ -55,14 +55,9 @@ function attributeValue(attribute: string, table: Record<string, string>, value:
  * Low-level primitive: it does **not** default `path` - that default (`'/'`)
  * lives in `ResponseBuilder.cookie()`. The value is `encodeURIComponent`-encoded.
  *
- * @param name Cookie name, validated as an RFC 6265 token.
- * @param value Cookie value, URI-encoded automatically.
- * @param options Cookie attributes. `maxAge` is in **seconds**.
- * @throws {TypeError} If `name` is not a valid token, `path`/`domain` contains
- *   CR/LF, `;`, or control characters, `maxAge` is not finite, `expires` is
- *   an invalid `Date`, `sameSite` or `priority` is not one of the values its
- *   type lists, `sameSite` is `'none'` with an explicit `secure: false`, or
- *   `partitioned` is set without a resolved `Secure`.
+ * @throws {TypeError} For a name that is not an RFC 6265 token, `path` / `domain` with CR, LF, `;` or a control
+ *   character, a non-finite `maxAge`, an invalid `expires`, `sameSite` / `priority` outside its list, or
+ *   `sameSite: 'none'` / `partitioned` without a resolved `Secure`.
  */
 export function serializeCookie(name: string, value: string, options: CookieOptions = {}): string {
   if (!NAME_RE.test(name)) {
@@ -112,10 +107,8 @@ export function serializeCookie(name: string, value: string, options: CookieOpti
     throw new TypeError('SameSite=None requires Secure; remove secure: false or use a different sameSite')
   }
 
-  // Auto-enable Secure for SameSite=None, which browsers require.
   const secure = options.secure ?? (options.sameSite === 'none' ? true : undefined)
 
-  // Partitioned (CHIPS) cookies are only valid with Secure.
   if (options.partitioned && !secure) {
     throw new TypeError('Partitioned requires Secure; set secure: true')
   }

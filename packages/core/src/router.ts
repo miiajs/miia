@@ -332,8 +332,8 @@ export class Router {
    * At every segment a static child beats the param child, which beats a wildcard. The walk
    * follows the best branch only, so a hit costs one pass; when it dead-ends after passing
    * over a lower-priority branch, `search()` backs up to the first such node and tries the rest.
-   * The walk stays inline on purpose: moved into a helper, it measured slower on every lookup,
-   * static hits included (a small `matchTrie()` gets inlined into `match()`).
+   * The walk stays inline on purpose, slower as a helper on every lookup, static hits included
+   * (a small `matchTrie()` gets inlined into `match()`).
    */
   private matchTrie(method: string, pathSegments: string[]): MatchResult | null {
     const root = this.tries.get(method)

@@ -48,43 +48,11 @@ import type {
 export interface MiiaOptions {
   logger?: LoggerService | LoggerConfig | false
   /**
-   * Register process signal handlers that gracefully call `destroy()` when
-   * the process receives SIGTERM/SIGINT/SIGHUP. Registered on first `listen()`
-   * call (not in the constructor) so embedded `app.fetch` use cases (e.g. for
-   * serverless) do not pick up global handlers.
-   *
-   * - `true` (default) - register handlers for `['SIGTERM', 'SIGINT', 'SIGHUP']`
-   * - `false` - do not register; user is responsible for calling `destroy()`
-   * - `NodeJS.Signals[]` - custom subset of signals (empty array is equivalent
-   *   to `false` - no signals registered)
-   *
-   * On signal: logs `Received <signal>, shutting down gracefully...`,
-   * awaits `destroy()`, exits with code 0 (or 1 if destroy throws).
-   * `destroy()` closes the server, then runs `onShutdown()` on every singleton,
-   * then `onDestroy()`, both in reverse dependency order; a failing step does
-   * not stop the rest - each failure is logged and `destroy()` throws at the end.
-   * Concurrent signals are guarded - only the first one initiates shutdown.
-   *
-   * Notes:
-   * - `process.exit(0)` after `destroy()` cancels non-awaited timers and any
-   *   remaining open handles. Acceptable trade-off for deterministic exit.
-   * - Pressing Ctrl+C twice: the first SIGINT triggers Miia shutdown, after
-   *   which the handler is gone (`process.once`); the second SIGINT goes to
-   *   the OS default action (process kill). This is conventional Unix
-   *   behaviour, not a bug.
-   * - Existing user `process.on('SIGTERM', ...)` listeners co-exist with
-   *   Miia's; both fire on signal. Pass `shutdownHooks: false` to opt out
-   *   if you fully manage shutdown yourself.
-   * - Windows: SIGHUP is not supported. The default array filters it out
-   *   silently on win32; SIGTERM/SIGINT still active.
-   * - `TestApp` does not call `listen()`, so handlers are never registered
-   *   in tests - safe by construction.
-   * - Multi-Miia (multiple instances in one process): all instances receive
-   *   the signal and start their own `destroy()` concurrently. The first to
-   *   reach `process.exit(0)` terminates the process; others' cleanup may
-   *   be interrupted mid-flight. Pass `shutdownHooks: false` on secondary
-   *   instances and have the primary tear them down manually before its
-   *   own `destroy()`.
+   * Signal handlers that await `destroy()` and exit (1 if it throws), registered on the first `listen()`.
+   * - `true` (default) - `['SIGTERM', 'SIGINT', 'SIGHUP']`, SIGHUP skipped on Windows
+   * - `false` or `[]` - none; call `destroy()` yourself
+   * - `NodeJS.Signals[]` - these signals only
+   * Details: /docs/core-concepts/app-lifecycle
    */
   shutdownHooks?: boolean | NodeJS.Signals[]
   /**
@@ -140,7 +108,7 @@ const JSON_RESPONSE_INIT = Object.freeze({
   status: 200,
   headers: Object.freeze({ 'Content-Type': 'application/json' }),
 })
-// Lower case, as the error path wrote it through Headers: node-server sends a plain object's names as they are
+// Lower case, as Headers would give it: node-server sends a plain object's names as they are
 const ERROR_HEADERS = Object.freeze({ 'content-type': 'application/json' })
 const NOT_FOUND_INIT = Object.freeze({ status: 404, headers: ERROR_HEADERS })
 const DONE = Promise.resolve()
@@ -150,23 +118,7 @@ const UNSERIALIZED = Symbol('unserialized')
 
 // ─── Miia Application ───────────────────────────────────────
 
-/**
- * Top-level application entry point.
- *
- * **Graceful shutdown.** When `listen()` is called, Miia registers SIGTERM,
- * SIGINT, and SIGHUP handlers that gracefully call `destroy()` and
- * `process.exit(0)`. This ensures the shutdown hooks run on Ctrl+C and on
- * container orchestrator stops (K8s, Docker, systemd): `onShutdown()` (stop
- * taking work, drain) on every singleton, then `onDestroy()` (database
- * disconnects, broker cleanup), both in reverse dependency order.
- *
- * For embedded use cases (serverless via `app.fetch`, multi-Miia processes,
- * custom bootstrap), opt out via `new Miia({ shutdownHooks: false })` and
- * call `destroy()` manually. `TestApp` does not register handlers because
- * it never calls `listen()`.
- *
- * See `MiiaOptions.shutdownHooks` for full behavioural details.
- */
+/** Top-level application entry point. Graceful shutdown: `MiiaOptions.shutdownHooks`. */
 export class Miia {
   private container = new Container()
   private router = new Router()
@@ -189,12 +141,7 @@ export class Miia {
   private shutdownInProgress = false
   /** The shutdown in progress: a concurrent destroy() shares it. */
   private destroying?: Promise<void>
-  /**
-   * Tracks listeners we registered so destroy() can `process.off()` them
-   * symmetrically. Without this, every Miia instance that calls listen()
-   * leaks 3 process listeners (SIGTERM/SIGINT/SIGHUP) - test runs add up
-   * fast and Node will warn MaxListenersExceededWarning after ~10 tests.
-   */
+  /** The listeners listen() added, removed by destroy(): otherwise every instance that listens leaks one per signal. */
   private registeredShutdownHandlers: Array<{ signal: NodeJS.Signals; listener: NodeJS.SignalsListener }> = []
 
   constructor(options?: MiiaOptions) {
@@ -209,8 +156,6 @@ export class Miia {
       Logger.setLogger(installed)
     }
     this.logger = new Logger('App')
-    // Normalize trustProxy once: false/undefined -> false; true -> leftmost XFF;
-    // string -> single trusted header; array -> lowercased copy (case-insensitive).
     this.trustProxy = normalizeTrustProxy(options?.trustProxy)
     this.shutdownHooksOption = options?.shutdownHooks ?? true
     // Before any register() call, so every route registration (including
@@ -220,18 +165,11 @@ export class Miia {
     // no prefix, and skipping the setter keeps it out of validation too.
     if (options?.globalPrefix) this.router.globalPrefix = options.globalPrefix
 
-    // Auto-register DiscoveryService so any provider can inject it without
-    // explicit module registration. Factory closure captures `this.container`
-    // - keeps Container encapsulated (not self-injectable).
+    // The container itself is no token: DiscoveryService gets it through the closure
     this.container.register(DiscoveryService, () => new DiscoveryService(this.container), 'singleton')
-
-    // Expose Router via DI so providers can programmatically register routes
-    // (e.g. @miiajs/swagger does this inside onReady()).
+    // For providers that add routes from onReady(), as @miiajs/swagger does
     this.container.register(Router, () => this.router, 'singleton')
-
-    // Public DI introspection API. Read-only wrapper over Container so user
-    // code can inspect provider registration without exposing register/destroy.
-    // This one is bound to the root; inject(Resolver) gets one for its module.
+    // Bound to the root; inject(Resolver) gets one for its module
     this.container.registerResolver()
 
     // Seeded into the scope of every request, so the factory never runs.
@@ -318,9 +256,7 @@ export class Miia {
     const ctx = new Context(req, search, env, this.trustProxy, this.container)
     const method = req.method
 
-    // Slow path: global middleware wraps router.match + per-route pipeline + handler.
-    // Errors (including NotFoundException from router) bubble through the onion so
-    // global middleware can observe them via try/catch around `await next()`.
+    // Global middleware wraps the match too, so it sees a 404 as a NotFoundException
     if (this.compiledGlobalPipeline !== undefined) {
       return this.handleWithGlobalPipeline(this.compiledGlobalPipeline, pathname, ctx, method)
     }
@@ -451,9 +387,6 @@ export class Miia {
   }
 
   private async runDestroy(): Promise<void> {
-    // Unregister signal listeners we added so repeated listen()+destroy() in
-    // tests does not leak. Idempotent - no-op if registerShutdownHandlers
-    // was never called or shutdownHooks: false.
     const emitter: NodeJS.EventEmitter = process
     for (const { signal, listener } of this.registeredShutdownHandlers) {
       emitter.off(signal, listener)
@@ -499,10 +432,7 @@ export class Miia {
       ? this.shutdownHooksOption
       : ['SIGTERM', 'SIGINT', 'SIGHUP']
 
-    // Filter platform-incompatible signals. SIGHUP is not supported on Windows
-    // and process.once('SIGHUP', ...) emits a runtime warning there. Skip
-    // silently rather than warn or throw - users on Windows still get
-    // SIGTERM/SIGINT coverage from the default array.
+    // Windows has no SIGHUP and process.once('SIGHUP') warns there: skipped silently
     const signals = requested.filter((sig) => {
       if (process.platform === 'win32' && sig === 'SIGHUP') return false
       return true
@@ -762,15 +692,7 @@ export class Miia {
    * Rejects a body that declares too much, and makes the route's limit hold
    * for one that declares nothing.
    *
-   * A chunked body has no length to check, so the limit can only be enforced
-   * as the bytes arrive - by whoever owns the stream. Adapters that build the
-   * body themselves expose a `_bodyLimit` slot for exactly that; the write
-   * narrows what they already hold, never widens it. The runtime's own
-   * `Request` has no slot: its body is wrapped in a counter, and `ctx.req`
-   * becomes the wrapper. Left as they are: a body read or locked before
-   * routing, which only the ceiling holds, an object that is not a `Request`,
-   * and under listen() on Bun a route whose limit is the cap Bun.serve already
-   * enforces.
+   * Left alone: a body read or locked before routing, a non-`Request` object, a route whose limit Bun.serve holds.
    */
   private checkBodyLimit(ctx: Context, limit: number): PayloadTooLargeException | null {
     const req = ctx.req
@@ -876,10 +798,9 @@ class Context implements RequestContext {
         } else {
           candidate = value.trim() // vendor headers (cf-connecting-ip etc.) are single-value
         }
-        if (candidate) return candidate // empty/whitespace value -> next header / socket
-        // Deliberate: an empty leftmost in XFF (" , 2.2.2.2") drops the WHOLE header to the
-        // next entry in the trust list / socket - we do NOT try later XFF elements (they are
-        // even less trusted than the leftmost; simplicity beats heuristics on broken input).
+        if (candidate) return candidate
+        // Deliberate: an empty leftmost XFF entry (" , 2.2.2.2") moves on to the next header or the socket,
+        // never to a later entry, which is trusted even less
       }
     }
     return this.conn.remoteAddress

@@ -1,72 +1,23 @@
 /**
- * @miiajs/node-server - high-performance Node.js HTTP server for Web API frameworks.
+ * @miiajs/node-server - a node:http server for a fetch handler (`app.listen(port, serve)`).
  *
- * ## Architecture
+ * - Lazy Request proxy: a plain object with getters over IncomingMessage. Headers, signal and the real Request
+ *   (a streamed body, `blob()`, `formData()`, `clone()`) are built on first access.
+ * - A body with Content-Length <= `bufferThreshold` is read into one `Uint8Array` and decoded straight into
+ *   `text()`, `json()`, `arrayBuffer()` and `bytes()`, with no real Request; a larger or chunked one is streamed.
+ * - LightResponse: `serve()` puts it in place of `globalThis.Response` and `close()` restores the original. A
+ *   string, null or Uint8Array body stays a `[status, body, headers]` tuple written with `writeHead()` + `end()`,
+ *   with no Promise when the handler returns synchronously. `instanceof Response` holds for a real one too.
+ * - A declared Content-Length over `maxBodySize` gets a 413 before the handler runs. A body left unread is drained
+ *   once the response is done, so the connection is kept.
  *
- * Three optimizations inspired by @hono/node-server that eliminate Web API
- * overhead on Node.js:
+ * The `_bodyLimit` slot: a request with a body and no valid Content-Length carries the cap its stream is held to,
+ * `maxBodySize` or null for none. @miiajs/core narrows it to the matched route's limit after routing (`Math.min`,
+ * never wider), and the stream reads it on every chunk, so bytes that came before the narrowing count. Past it the
+ * stream errors with an Error named 'PayloadTooLargeError' (this package does not depend on core), which core
+ * answers with a 413.
  *
- * 1. **Lazy Request Proxy** - instead of `new Request()`, creates a plain
- *    object with getters that read from IncomingMessage directly.
- *    `req.url` and `req.method` are simple property reads. Headers, body,
- *    signal, and the real Request are created lazily on first access.
- *
- * 2. **Cached Response (LightResponse)** - overrides `globalThis.Response` so
- *    `new Response(body, init)` stores `[status, body, headers]` as a tuple
- *    for string/null/Uint8Array bodies. The real GlobalResponse is never
- *    created unless streaming body or advanced methods (clone, text, etc.)
- *    are accessed.
- *
- * 3. **Sync Listener** - no async/await in the request handler. When
- *    `handle()` returns a Response synchronously (a route without middleware,
- *    guards or schemas and a synchronous handler), it writes directly to
- *    ServerResponse via the CACHE fast path: `writeHead() + end(body)` - zero
- *    Promise allocation.
- *
- * ## Request Body Handling
- *
- * - **Buffered** - a body with Content-Length <= `bufferThreshold` (100KB) is
- *   read into a `Promise<Uint8Array>` and decoded straight into `json()`,
- *   `text()`, `arrayBuffer()` and `bytes()`, without a real Request.
- * - **Streamed** - a larger or chunked body goes through a lazily created
- *   GlobalRequest backed by `incomingBody()`; a chunked one is capped in-stream
- *   at `_bodyLimit` (the adapter ceiling, narrowed by @miiajs/core to the route's
- *   own limit before the body is first read).
- * - **Early 413** - a declared Content-Length over `maxBodySize` is answered
- *   before the handler runs, and the body is drained.
- * - Body can only be consumed once (Web API spec).
- *
- * ## Abort & Cleanup
- *
- * - **AbortController** - created lazily on `req.signal` access. Close
- *   listener is registered at that point to abort on client disconnect.
- * - **Body drain** - for a request with a body, the close listener is
- *   registered eagerly to drain what is left of the body once the response is
- *   done (500ms timeout, 64MB limit), so a response written before the body is
- *   read keeps the connection.
- * - **GET/HEAD** - no close listener overhead (lazy via `_ensureCloseListener`).
- *
- * ## Global Override
- *
- * `serve()` replaces `globalThis.Response` with LightResponse; `close()`
- * restores the original. LightResponse has the real class in its prototype
- * chain (`Object.setPrototypeOf`), and its `Symbol.hasInstance` takes a real
- * Response too - what `fetch()` and `clone()` return - so `instanceof Response`
- * holds for both kinds. A real one has no cached tuple and goes out through
- * `sendFullResponse()`.
- *
- * ## Known Limitations
- *
- * - `clone()` returns a GlobalResponse, not LightResponse - `instanceof
- *   Response` holds for it, its `constructor` is not the global `Response`.
- * - `formData()` creates a real GlobalRequest (Content-Type boundary parsing).
- * - The real GlobalRequest is built on `req.url` as it is: under a Host that
- *   makes no URL (`x:99999`, `[::1`), a request that needs one (a streamed
- *   body, `blob()`, `formData()`, `clone()`) ends in a 500.
- * - `req.clone()` after a buffered body was read returns a request that
- *   holds the body again, where a real Request throws.
- * - Multiple adapter instances: second `close()` restores GlobalResponse,
- *   which may break a still-running first adapter.
+ * Two adapters in one process share `globalThis.Response`: the second `close()` restores it under the first.
  */
 
 import { createServer, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from 'node:http'
@@ -729,9 +680,8 @@ function sendError(nodeRes: ServerResponse, error: unknown, logger: LoggerLike, 
 /**
  * The 413 for a declared Content-Length over the cap, before any of the body is read. It keeps the connection: with
  * `Connection: close` Node destroys the socket once the response is written, and a destroy with the upload still
- * unread resets the connection - a client still uploading could lose the 413 to the reset (up to a third of fetch
- * and a tenth of node:http uploads of 64 MB, measured). The caller drains the body instead (drainIncoming), which
- * leaves the connection reusable, or destroys it at DRAIN_TIMEOUT or MAX_DRAIN_BYTES.
+ * unread resets the connection - a client still uploading can lose the 413 to the reset. The caller drains the body
+ * instead (drainIncoming), which leaves the connection reusable, or destroys it at DRAIN_TIMEOUT or MAX_DRAIN_BYTES.
  */
 function send413(nodeRes: ServerResponse): void {
   if (nodeRes.headersSent || nodeRes.closed) return
@@ -1059,18 +1009,9 @@ function createListener(
         ensureCloseListener()
       } else if (hasBody) {
         // ── Stream path: large body, no Content-Length ──
-        // Chunked bodies can't be pre-checked - cap them in-stream. CL-framed
-        // bodies are bounded by Node's parser and were pre-checked above.
-        // `!(cl >= 0)`, not `cl < 0`: a malformed header yields cl = NaN, for
-        // which both the early 413 and `cl < 0` are false.
-        //
-        // This is the ceiling, not the last word: @miiajs/core narrows the same
-        // slot to the matched route's own limit once routing has happened, and
-        // the stream `_getReal()` builds reads it on every chunk, so a stream
-        // built before routing (`req.body`, `clone()`) is held to it from the
-        // next chunk on. Keep the write here and the read there - a caller
-        // outside this package depends on the slot staying assignable between
-        // the two.
+        // The ceiling for a body with no valid length (`!(cl >= 0)`: a malformed one is NaN). Core narrows the slot
+        // to the route's limit, and the stream `_getReal()` builds reads it on every chunk. Keep the write here and
+        // the read there: core depends on the slot staying assignable between the two.
         if (maxBodySize !== false && !(cl >= 0)) req._bodyLimit = maxBodySize
         ensureCloseListener()
       } else {
