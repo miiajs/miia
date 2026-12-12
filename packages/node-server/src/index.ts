@@ -209,14 +209,13 @@ const requestProto: Record<string | symbol, any> = {
             ;(init as any).duplex = 'half'
           }
         } else {
-          // Stream path - the request as a web stream, capped when a body limit
-          // is set (chunked bodies). Single injection point: every consumer
-          // (json/text/arrayBuffer/blob/formData/body) goes through here.
+          // Stream path - the request as a web stream, capped at the `_bodyLimit`
+          // slot, read on every chunk, when no valid length is declared (chunked
+          // bodies). Single injection point: every consumer
+          // (json/text/arrayBuffer/blob/formData/body/clone) goes through here.
           let stream = incomingBody(this._incoming) as any
-          if (this._bodyLimit !== null) {
-            const limit: number = this._bodyLimit
-            stream = limitStream(stream, () => limit)
-          }
+          const cl = +(this._incoming.headers['content-length'] ?? -1)
+          if (!(cl >= 0)) stream = limitStream(stream, () => this._bodyLimit)
           init.body = stream
           ;(init as any).duplex = 'half'
         }
@@ -818,7 +817,7 @@ function incomingBody(incoming: IncomingMessage): ReadableStream<Uint8Array> {
 }
 
 /**
- * Caps a body stream at `limit()` bytes, null for no cap - read on every
+ * Caps a body stream at `limitOf()` bytes, null for no cap - read on every
  * chunk, so a limit lowered while the body arrives counts what came before.
  * On exceed the consumer's side errors (req.text()/json() reject with
  * PayloadTooLargeError) and the source is cancelled, which stops reading the
@@ -831,18 +830,16 @@ function limitStream(source: ReadableStream<Uint8Array>, limitOf: () => number |
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       const { done, value } = await reader.read()
-      if (done) {
-        controller.close()
-        return
-      }
-      total += value.byteLength
+      if (!done) total += value.byteLength
+      // At the end too: the limit may have been lowered after the last chunk was counted
       const limit = limitOf()
       if (limit !== null && total > limit) {
         controller.error(payloadTooLargeError(limit))
         reader.cancel().catch(() => {})
         return
       }
-      controller.enqueue(value)
+      if (done) controller.close()
+      else controller.enqueue(value)
     },
     cancel(reason) {
       return reader.cancel(reason)
@@ -1069,9 +1066,11 @@ function createListener(
         //
         // This is the ceiling, not the last word: @miiajs/core narrows the same
         // slot to the matched route's own limit once routing has happened, and
-        // `_getReal()` reads it when the body is first materialized. Keep the
-        // write here and the read there - a caller outside this package depends
-        // on the slot staying assignable between the two.
+        // the stream `_getReal()` builds reads it on every chunk, so a stream
+        // built before routing (`req.body`, `clone()`) is held to it from the
+        // next chunk on. Keep the write here and the read there - a caller
+        // outside this package depends on the slot staying assignable between
+        // the two.
         if (maxBodySize !== false && !(cl >= 0)) req._bodyLimit = maxBodySize
         ensureCloseListener()
       } else {
