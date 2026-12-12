@@ -623,24 +623,10 @@ function safeSend(nodeRes: ServerResponse, response: any, logger: LoggerLike): v
   }
 }
 
-const closeWatchers = new WeakMap<Socket, Set<() => void>>()
-
-/**
- * Runs `watcher` when the connection closes; the returned function takes it off. One listener per connection, however
- * many responses it carries at once (pipelining).
- */
+/** Runs `watcher` when the connection closes; the returned function takes it off. */
 function onSocketClose(socket: Socket, watcher: () => void): () => void {
-  let watchers = closeWatchers.get(socket)
-  if (!watchers) {
-    const all = new Set<() => void>()
-    closeWatchers.set(socket, all)
-    socket.once('close', () => {
-      for (const run of all) run()
-    })
-    watchers = all
-  }
-  watchers.add(watcher)
-  return () => watchers.delete(watcher)
+  socket.once('close', watcher)
+  return () => socket.off('close', watcher)
 }
 
 /**

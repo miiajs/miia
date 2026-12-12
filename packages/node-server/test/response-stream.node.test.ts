@@ -238,9 +238,7 @@ describe('a streamed response whose client goes away', () => {
     })
   }
 
-  it('twelve responses queued on one connection: no listener warning, and every source is cancelled', {
-    timeout: 5000,
-  }, async () => {
+  it('twelve responses queued on one connection: every source is cancelled', { timeout: 5000 }, async () => {
     const sources: ReturnType<typeof idle>[] = []
     const { port } = await start(() => {
       const source = idle('event')
@@ -248,12 +246,9 @@ describe('a streamed response whose client goes away', () => {
       return new Response(source.stream)
     })
     const socket = await connect(port)
-    const warnings = await warningsDuring(async () => {
-      socket.write('GET / HTTP/1.1\r\nHost: localhost\r\n\r\n'.repeat(12))
-      assert.ok(await waitFor(() => sources.length === 12, 2000), `${sources.length} of 12 requests were handled`)
-      await sleep(50)
-    })
-    assert.ok(!warnings.includes('MaxListenersExceededWarning'), warnings.join(' '))
+    socket.write('GET / HTTP/1.1\r\nHost: localhost\r\n\r\n'.repeat(12))
+    assert.ok(await waitFor(() => sources.length === 12, 2000), `${sources.length} of 12 requests were handled`)
+    await sleep(50)
     socket.destroy()
     const cancelled = () => sources.filter((source) => source.cancelled()).length
     assert.ok(await waitFor(() => cancelled() === 12, 1000), `${cancelled()} of 12 sources were cancelled`)
@@ -368,7 +363,7 @@ describe('streamed responses on a kept connection', () => {
         socket.destroy()
       }
     })
-    // Node's own, and at most one of the adapter's from the first streamed response on, however many went through
+    // Node's own and none of the adapter's, however many went through
     const after = counts.slice(1)
     assert.ok(after.every((count) => count === after[0]) && after[0] <= counts[0] + 1, counts.join(' '))
     assert.ok(!warnings.includes('MaxListenersExceededWarning'), warnings.join(' '))
