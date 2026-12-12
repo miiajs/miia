@@ -838,8 +838,7 @@ class Context implements RequestContext {
   private _rawQuery: URLSearchParams | null = null
   private _jsonPromise: Promise<unknown> | null = null
   private _textPromise: Promise<string> | null = null
-  /** @internal */
-  _env: unknown
+  private _env: unknown
   private _trustProxy: string[] | false
   private _connInfo: ConnInfo | null = null
   private _cookieJar: CookieJar | null = null

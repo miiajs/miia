@@ -347,7 +347,7 @@ Swagger routes register themselves with `{ skipGlobalGuards: true, skipGlobalPre
 - `serveStatic(app, prefix, root, options?)` - registers wildcard GET route on app
 - `createStaticHandler(root, options?)` - returns handler for manual registration
 
-Features: MIME detection (50+ types, customizable), directory traversal protection, `Cache-Control`, index file with trailing slash redirect, file streaming via `node:fs`. A `req.url` that is not a URL on its own - Bun's relative url for an invalid `Host` (`x/y`), node-server's `Host` that makes no URL (`x:99999`) - is read as a path on localhost (`parseUrl()`); the trailing-slash redirect for it carries a path-only `Location` with one leading slash, so it is never protocol-relative.
+Features: MIME detection (50+ types, customizable), directory traversal protection, `Cache-Control`, index file with trailing slash redirect, file streaming via `node:fs`. A `req.url` that is not a URL on its own - Bun's relative url for an invalid `Host` (`x/y`), node-server's and uws-server's `Host` that makes no URL (`x:99999`) - is read as a path on localhost (`parseUrl()`); the trailing-slash redirect for it carries a path-only `Location` with one leading slash, so it is never protocol-relative.
 
 The mount sits under the app's `globalPrefix` like any other route; `skipGlobalPrefix: true` pins it to `prefix` instead - the SPA-at-`/` in front of a prefixed API case. That flag lives on `ServeStaticMountOptions` (what `serveStatic()` takes, extends `ServeStaticOptions`), not on `ServeStaticOptions` itself, which `createStaticHandler()` takes and which owns no mount.
 
