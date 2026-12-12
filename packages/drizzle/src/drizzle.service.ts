@@ -45,8 +45,8 @@ export class DrizzleService {
         this._db = db
         return
       } catch (error: any) {
-        // Resource leak fix: close client if connect succeeded but a later
-        // step (createDb, etc) failed.
+        // A client that connected before a later step (createDb, etc) failed
+        // would otherwise stay open.
         if (client) {
           try {
             await closeConnection(this.options.dialect, client)

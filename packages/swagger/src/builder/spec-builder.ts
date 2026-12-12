@@ -99,19 +99,15 @@ export class SpecBuilder {
     tagSet: Set<string>,
     globalGuards: readonly unknown[],
   ): void {
-    // Check exclude
     if (this.isExcluded(controller, '*')) return
 
-    // Tags
     const tags = getMeta<string[]>(controller, API_TAG) ?? [controller.name.replace(/Controller$/, '')]
     for (const tag of tags) tagSet.add(tag)
 
-    // Class-level metadata
     const classGuards = getMeta<Guard[]>(controller, CLASS_GUARDS) ?? []
     const classSecurity = this.getClassSecurity(controller)
     const classHeaders = this.getClassHeaders(controller)
 
-    // Routes
     const routes = getMeta<RouteDefinition[]>(controller, ROUTES) ?? []
     const statusMap = getMeta<Map<string, number>>(controller, STATUSES)
     const bodySchemaMap = getMeta<Map<string, ZodLike>>(controller, BODY_SCHEMAS)
@@ -137,14 +133,12 @@ export class SpecBuilder {
       const operation: Record<string, any> = { tags }
       const namePrefix = `${controller.name}_${route.handlerName}`
 
-      // Operation metadata
       const opMeta = operationMap?.get(route.handlerName)
       if (opMeta?.summary) operation.summary = opMeta.summary
       if (opMeta?.description) operation.description = opMeta.description
       if (opMeta?.operationId) operation.operationId = opMeta.operationId
       if (opMeta?.deprecated) operation.deprecated = true
 
-      // Parameters
       const parameters = this.buildParameters(
         route,
         prefix,
@@ -159,7 +153,6 @@ export class SpecBuilder {
       )
       if (parameters.length) operation.parameters = parameters
 
-      // Request body
       const routeBodySchema = bodySchemaMap?.get(route.handlerName)
       const bodySchema = apiBodySchemaMap?.get(route.handlerName) ?? routeBodySchema
       if (bodySchema) {
@@ -182,7 +175,6 @@ export class SpecBuilder {
         }
       }
 
-      // Responses
       const customStatus = statusMap?.get(route.handlerName)
       const explicitResponses = responseMap?.get(route.handlerName) ?? []
       const skipSet = getSkipSet(controller, route.handlerName)
@@ -203,11 +195,9 @@ export class SpecBuilder {
         namePrefix,
       )
 
-      // Security
       const security = this.buildSecurity(classSecurity, methodSecurityMap?.get(route.handlerName))
       if (security.length) operation.security = security
 
-      // Add to paths
       if (!doc.paths[fullPath]) doc.paths[fullPath] = {}
       doc.paths[fullPath][method] = operation
     }
@@ -232,7 +222,6 @@ export class SpecBuilder {
     const pathParamNames = extractPathParams(fullPath)
     const explicitParamNames = new Set((explicitParams ?? []).map((p) => p.name))
 
-    // Add explicit params first
     for (const param of explicitParams ?? []) {
       parameters.push({
         name: param.name,
@@ -339,7 +328,6 @@ export class SpecBuilder {
     const responses: Record<string, any> = {}
     const explicitStatuses = new Set(explicit.map((r) => r.status))
 
-    // Default success response
     if (!explicit.some((r) => r.status >= 200 && r.status < 400)) {
       const hasBody = defaultStatus >= 200 && defaultStatus < 300 && defaultStatus !== 204 && defaultStatus !== 205
       responses[String(defaultStatus)] = {
@@ -348,7 +336,6 @@ export class SpecBuilder {
       }
     }
 
-    // Explicit responses
     for (const res of explicit) {
       const entry: Record<string, any> = {
         description: res.description ?? describeStatus(res.status),
@@ -368,13 +355,11 @@ export class SpecBuilder {
       responses[String(res.status)] = entry
     }
 
-    // Guard-declared rejection codes
     for (const [status, description] of guardStatuses) {
       if (explicitStatuses.has(status)) continue
       responses[String(status)] = { description: description ?? describeStatus(status) }
     }
 
-    // Auto-add 422 for validation
     if (hasValidation && !explicitStatuses.has(422)) {
       responses['422'] = { description: 'Unprocessable Entity' }
     }

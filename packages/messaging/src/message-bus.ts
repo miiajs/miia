@@ -57,42 +57,12 @@ function describeInitialPosition(position: unknown): string {
 const VALID_INITIAL_POSITIONS = "'latest', 'earliest' or { since: ms } with a positive integer number of milliseconds"
 
 /**
- * Central message bus. Inject from any provider:
- *
- * ```ts
- * @Injectable()
- * class OrderService {
- *   private bus = inject(MessageBus)
- *
- *   async placeOrder(order: OrderPlaced) {
- *     await this.bus.publish(OrderPlaced, order)
- *   }
- * }
- * ```
- *
- * `@On` handlers are discovered via `DiscoveryService` during `onReady()`.
- * Each `@On` becomes its own broker subscription with an auto-derived
- * consumer group `<topic>__<ClassName>_<methodName>` (or
- * `<appName>:<topic>__<ClassName>_<methodName>` when `MessagingModule.configure`
- * provides `appName`). Handlers run independently - retry, ack/nack,
- * mode/concurrency are isolated per handler.
- *
- * For multi-bus setups, use `MessagingModule.configure(opts, { name })` and inject
- * the named bus via `inject(messageBus(name))`. Handlers target a specific bus
- * via `@On(event, { bus: name })`.
- *
- * `MessageBus.publish` and `MessageTransport.publish` share the method name
- * but live at different layers: `MessageBus.publish(event, payload, meta)`
- * is the high-level API that fills in `id`/`timestamp`/`attempt` and hands
- * a fully-formed envelope to `MessageTransport.publish(envelope)`. Both can
- * appear in stack traces; signature shape (envelope vs payload+meta) makes
- * the layer obvious.
+ * Publishes events and subscribes the `@On` handlers of its bus in `onReady()`, one subscription per handler. Inject
+ * it with `inject(MessageBus)`, a named bus with `inject(messageBus(name))`.
  */
 @Injectable({ hint: 'MessagingModule.configure()' })
 export class MessageBus {
-  // Field-init for shared globals (idiomatic MiiaJS pattern).
   private discovery = inject(DiscoveryService)
-  // Logger init in constructor body because it depends on busName.
   private logger: Logger
   private subscriptions: Subscription[] = []
 
@@ -131,7 +101,6 @@ export class MessageBus {
       }
     }
 
-    // Filter to handlers targeting THIS bus.
     const handlers = allHandlers.filter((h) => (h.metadata.bus || null) === this.busName)
 
     const transportName = (this.transport as object).constructor.name
@@ -154,7 +123,6 @@ export class MessageBus {
     for (const h of handlers) {
       const meta = h.metadata
 
-      // Startup validation: @Idempotent without configured store → fail fast.
       const idemMeta = this.getIdempotentMeta(h.ctor, h.methodName)
       if (idemMeta && !this.idempotencyStore) {
         throw new Error(
@@ -164,7 +132,6 @@ export class MessageBus {
         )
       }
 
-      // broadcast and explicit group are conceptually opposite intents.
       if (meta.broadcast && meta.group) {
         throw new Error(
           `[messaging] @On on ${h.ctor.name}.${h.methodName}: broadcast and group are mutually exclusive. ` +
@@ -188,8 +155,6 @@ export class MessageBus {
         )
       }
 
-      // Explicit broker group requires the transport to support
-      // competing-consumers semantic (broker round-robin within a group).
       if (meta.group && !this.transport.supportsCompetingConsumers) {
         throw new Error(
           `[messaging] @On on ${h.ctor.name}.${h.methodName} on bus '${this.busName ?? '<default>'}' ` +
@@ -296,28 +261,8 @@ export class MessageBus {
   }
 
   /**
-   * Publish a message. Meta fields are optional and additive - the framework
-   * fills in `id`, `timestamp`, and `attempt`. Composes onto
-   * `MessageTransport.publish(envelope)` internally.
-   *
-   * `payload` is typed by the event: the schema's input, or `unknown` for an event without a schema. The schema itself
-   * runs only on the consumer side, before each handler.
-   *
-   * For distributed tracing, populate `traceparent` (and optionally `tracestate`)
-   * from your tracing library so consumers can continue the trace.
-   *
-   * @example
-   * ```ts
-   * import { trace } from '@opentelemetry/api'
-   *
-   * const span = trace.getActiveSpan()
-   * const ctx = span?.spanContext()
-   * await bus.publish(OrderPlaced, order, {
-   *   traceparent: ctx
-   *     ? `00-${ctx.traceId}-${ctx.spanId}-${ctx.traceFlags.toString(16).padStart(2, '0')}`
-   *     : undefined,
-   * })
-   * ```
+   * Publishes `payload` (typed by the event's schema input, `unknown` without a schema) under the event's topic,
+   * filling in `id`, `timestamp` and `attempt`. The schema runs only on the consumer side, before each handler.
    */
   async publish<C extends EventContract<any, any>>(
     event: C,

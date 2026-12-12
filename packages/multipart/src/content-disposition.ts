@@ -13,8 +13,9 @@ const EMPTY: ParsedDisposition = {}
  * multipasta 0.2.8 reads the header with fast-content-type-parse, whose
  * quoted-string pattern stops at U+00FF: a single character above it voids the
  * whole header, so `name="файл"; filename="фото.png"` arrives as no name and no
- * filename at all. The raw header survives on `info.headers`, so the bridge
- * takes both parameters from here instead.
+ * filename at all, and a file with no `Content-Type` of its own as text. The
+ * raw header survives on `info.headers`, so the bridge takes both parameters
+ * from here instead, and the file/field split and media type follow from them.
  *
  * RFC 7578 prescribes raw UTF-8 for these parameters and advises against
  * RFC 2231/5987 encoding, so `filename*` is ignored in favour of `filename` -

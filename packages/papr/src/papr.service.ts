@@ -73,8 +73,8 @@ export class PaprService {
         this._papr = papr
         return
       } catch (error: any) {
-        // Resource leak fix: close client if connect succeeded but a later
-        // step (model creation, updateSchemas, etc) failed.
+        // A client that connected before a later step (model creation,
+        // updateSchemas, etc) failed would otherwise stay open.
         if (client) {
           try {
             await closeConnection(client)

@@ -728,13 +728,7 @@ export class RedisStreamsTransport implements MessageTransport {
     }
   }
 
-  /**
-   * A housekeeping channel failed. The first failure of a run logs verbatim, then the channel goes quiet apart from
-   * one line per `FAILURE_LOG_WINDOW_MS` carrying the running count: a dead Redis fails every channel every tick, and
-   * the hundredth copy of one cause says nothing the first did not. A *changed* cause is a different matter - a sweep
-   * that stops saying `Connection is closed` and starts saying `NOGROUP` is news, and waiting out the window would
-   * bury it - so it skips the wait, up to `FAILURE_LOG_BURST` lines per window in case the detail never repeats.
-   */
+  /** A housekeeping channel failed, logged as `FAILURE_LOG_WINDOW_MS` and `FAILURE_LOG_BURST` describe. */
   private reportFailure(channel: string, message: string, detail: string): void {
     const now = Date.now()
     const run = this.failures.get(channel)
@@ -749,10 +743,8 @@ export class RedisStreamsTransport implements MessageTransport {
       run.logsInWindow = 0
     }
     const changed = detail !== run.detail
-    // The count follows the cause, so the line a changed one prints counts that cause alone and starts at 1.
     run.causeCount = changed ? 1 : run.causeCount + 1
     run.detail = detail
-    // An unchanged cause is worth the window's one periodic line and nothing more; a changed one jumps that queue.
     if (!changed && run.logsInWindow > 0) return
     if (run.logsInWindow >= FAILURE_LOG_BURST) return
     run.logsInWindow++

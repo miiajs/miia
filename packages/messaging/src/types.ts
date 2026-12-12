@@ -18,16 +18,8 @@ export interface MessageMeta {
   correlationId?: string
   causationId?: string
   /**
-   * W3C Trace Context traceparent header value.
-   * Format: `00-<traceId>-<spanId>-<flags>` (e.g. `00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01`).
-   *
-   * Populate at publish time from your tracing library (OpenTelemetry, Datadog,
-   * Sentry, etc.). Consumers can restore span context to continue the
-   * distributed trace across service boundaries.
-   *
-   * Pass `undefined` to skip; do not pass an empty string (it would serialize
-   * as a truthy-looking invalid value on the consumer side).
-   *
+   * W3C `traceparent` (`00-<traceId>-<spanId>-<flags>`), set at publish from your tracing library so consumers can
+   * continue the trace. Leave it `undefined` to skip, not `''`.
    * @see https://www.w3.org/TR/trace-context/#traceparent-header
    */
   traceparent?: string
@@ -73,37 +65,18 @@ export type InitialPosition = 'latest' | 'earliest' | { since: number }
 export type InitialPositionKind = 'latest' | 'earliest' | 'since'
 
 export interface SubscribeOptions {
-  /**
-   * Consumer group for load-balancing between replicas/processes.
-   * Identical `group` across replicas = broker delivers each message to
-   * exactly one replica in the group. Different groups = fan-out (every
-   * group gets a copy). In-memory transport ignores this - within a single
-   * process local fan-out always runs every matching handler.
-   */
+  /** Consumer group: replicas in one group split the messages, different groups each get a copy. */
   group?: string
 
-  /**
-   * Prefetch-style: how many messages the transport may pull / process
-   * in parallel within one subscription. Redis Streams: XREADGROUP COUNT
-   * (batch) or number of sliding lanes. RabbitMQ: basic.qos prefetch.
-   * NATS: max_in_flight. Ignored by in-memory.
-   */
+  /** How many messages one subscription may process in parallel: the read count in batch mode, lanes in sliding. */
   concurrency?: number
 
-  /**
-   * Resolved effective dispatch mode for this subscription. The bus
-   * resolves this from `@On({ mode })` > bus default > `transport.defaultMode`
-   * and validates against `transport.supportedModes` before calling
-   * `subscribe()`. Transports may assume the value is in `supportedModes`.
-   */
+  /** Resolved dispatch mode (`@On({ mode })` > bus default > `transport.defaultMode`), always in `supportedModes`. */
   mode?: DispatchMode
 
   /**
-   * Marker that the group name encodes a per-process suffix (`@On({ broadcast: true })`).
-   * Transports that maintain stateful broker-side groups (Redis Streams, Kafka)
-   * use this flag to clean up orphaned groups from previous process incarnations
-   * on subscribe and to destroy the current group on shutdown. Transports
-   * without broker state (in-memory) ignore it.
+   * The group name carries a per-process suffix (`@On({ broadcast: true })`): a transport with broker-side groups
+   * removes those of earlier processes on subscribe and destroys its own on shutdown.
    */
   broadcast?: boolean
 
@@ -149,43 +122,19 @@ export const DEFAULT_RETRY: RetryConfig = {
 }
 
 /**
- * Transport contract. Concrete implementations:
- * - `InMemoryTransport` (shipped in this package; default for dev and tests)
- * - `RedisStreamsTransport` from `@miiajs/messaging-redis`
- * - Future: NATS, RabbitMQ, Kafka
- *
- * Retry/DLQ logic lives INSIDE each transport - different brokers have
- * different primitives (Redis Streams PEL, RabbitMQ DLX, NATS max_deliver).
- * Handlers return ack, nack or reject; transport decides what to do next.
+ * Transport contract (`InMemoryTransport` here, `RedisStreamsTransport` in `@miiajs/messaging-redis`). Retry and DLQ
+ * live inside the transport, on the broker's own primitives; a handler only returns ack, nack or reject.
  */
 export interface MessageTransport {
-  /**
-   * Dispatch modes this transport can implement. The bus reads this list to
-   * validate handler-requested modes during `MessageBus.onReady()`. Transports
-   * declare only modes for which they have a meaningful primitive - emulating
-   * a missing primitive (e.g. fake batch on a single-process transport) just
-   * adds an artificial barrier without value.
-   */
+  /** Modes with a real primitive behind them (do not emulate one); the bus checks handler modes against them. */
   readonly supportedModes: readonly DispatchMode[]
 
-  /**
-   * Mode used when neither the handler nor the bus configuration specifies
-   * one. Must be a member of `supportedModes`.
-   */
+  /** Mode used when neither the handler nor the bus sets one; must be in `supportedModes`. */
   readonly defaultMode: DispatchMode
 
   /**
-   * Whether the broker supports competing consumers within a single group:
-   * a single message is delivered to exactly one consumer in the group
-   * (round-robin / load balancing). When `true`, users can pass an explicit
-   * `@On({ group: '...' })` to share work between multiple handlers or
-   * replicas. When `false`, only fan-out semantics work; bus rejects explicit
-   * `group` at startup with a helpful error.
-   *
-   * Examples:
-   * - `true`: Redis Streams, Kafka, RabbitMQ, NATS Core queue groups, JetStream
-   * - `false`: InMemoryTransport (single process, no broker), Redis Pub/Sub
-   *   (no durable groups)
+   * Whether one message of a group goes to exactly one of its consumers. Without it only fan-out works and the bus
+   * refuses an explicit `@On({ group })` at startup.
    */
   readonly supportsCompetingConsumers: boolean
 

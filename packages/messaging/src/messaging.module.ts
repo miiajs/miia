@@ -30,18 +30,8 @@ export interface MessagingModuleOptions {
    */
   dispatch?: DispatchDefaults
   /**
-   * Application namespace for auto-derived consumer group names. When set,
-   * groups become `${appName}:${topic}__${ClassName}_${methodName}`. Use to
-   * avoid collisions when multiple services share a broker and have handlers
-   * with overlapping class names - without `appName`, their auto-derived
-   * groups collide and the broker round-robins messages between unrelated
-   * services.
-   *
-   * Does NOT prefix:
-   * - topics (those are shared cross-service contract)
-   * - explicit `@On({ group: '...' })` (user-controlled, full-qualified)
-   *
-   * Recommended for any production deployment with shared infrastructure.
+   * Prefix of auto-derived group names (`<appName>:<topic>__<Class>_<method>`), so services sharing a broker do not
+   * split each other's messages through same-named handlers. Topics and an explicit `@On({ group })` are not prefixed.
    */
   appName?: string
   /**
@@ -52,36 +42,15 @@ export interface MessagingModuleOptions {
 }
 
 /**
- * Dynamic module that registers a message transport, optional idempotency
- * store, and `MessageBus` in the container.
- *
- * Pass `{ name }` to register a **named bus** alongside the default
- * one - useful when an app needs more than one transport (Kafka + Redis,
- * internal in-memory bus + external Redis, etc.). Handlers target a specific
- * bus via `@On(event, { bus: name })`, providers inject it via `inject(messageBus(name))`.
+ * Registers a transport, an optional idempotency store and `MessageBus`. `{ name }` adds a named bus next to the
+ * default one: handlers pick it with `@On(event, { bus: name })`, providers with `inject(messageBus(name))`.
  *
  * @example
  * ```ts
- * // Static form, default bus
- * MessagingModule.configure({ transport: inMemoryTransport() })
- *
- * // Factory form with DI access
  * MessagingModule.configure((resolve) => ({
- *   transport: redisStreamsTransport({
- *     url: resolve(ConfigService).getOrThrow('REDIS_URL'),
- *   }),
+ *   transport: redisStreamsTransport({ url: resolve(ConfigService).getOrThrow('REDIS_URL') }),
  * }))
- *
- * // Multi-bus: default + named
- * MessagingModule.configure({ transport: redisStreamsTransport({ url: '...' }) })
- * MessagingModule.configure({ transport: kafkaTransport({ ... }) }, { name: 'kafka' })
- *
- * // In a handler
- * @On(OrderPlaced)                        // default bus
- * @On(LegacyUser, { bus: 'kafka' })       // named bus
- *
- * // In a provider
- * private kafka = inject(messageBus('kafka'))
+ * MessagingModule.configure({ transport: inMemoryTransport() }, { name: 'local' })
  * ```
  */
 export class MessagingModule {

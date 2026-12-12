@@ -17,6 +17,7 @@ export interface OnOptions {
    * `transport.supportsCompetingConsumers === true`.
    */
   group?: string
+  /** Per-handler subscription concurrency: messages read at once in batch mode, lanes in sliding mode. */
   concurrency?: number
   /**
    * Target bus name when multiple `MessagingModule.configure(opts, { name })` are
@@ -64,59 +65,19 @@ export interface IdempotentMeta {
 }
 
 /**
- * Marks a method as a message handler for `event`, a contract from `defineEvent()`. At app startup, MessageBus
- * discovers all `@On` methods via DiscoveryService (during `onReady`) and subscribes each one to the configured
- * transport.
+ * Marks a method as a handler for `event`, a contract from `defineEvent()`; `MessageBus` subscribes it in `onReady()`.
+ * The first parameter is typed by the event (the schema's output, `unknown` without a schema). Each payload is
+ * validated against the schema before the handler runs; one that does not match is dead-lettered without retry.
  *
- * The handler's first parameter is typed by the event: the schema's output, or `unknown` for an event without a
- * schema; a parameter of any other type does not compile. Before the handler runs, the bus validates the payload
- * against the event's schema and hands it the result (transforms and coercions applied); a payload that does not
- * match is dead-lettered without retry and the handler is not called.
+ * Each `@On` is its own subscription with the group `<topic>__<Class>_<method>` (`<appName>:` prefixed when set), so
+ * retry, ack and concurrency are per handler and the replicas of a handler split its messages. Several `@On` on one
+ * method give one subscription per event.
  *
- * @param event   The event contract. Its topic is a free-form string; transports do not interpret dots/slashes.
- * @param options.group        Explicit broker consumer group (competing-consumers
- *                             worker pool). Without it, an auto-derived
- *                             per-handler group is used.
- * @param options.concurrency  Per-handler subscription concurrency. In sliding
- *                             mode = number of lanes.
- * @param options.mode         Per-handler dispatch mode. Resolution: this
- *                             field > bus default > `transport.defaultMode`.
- * @param options.bus          Target bus for multi-bus setups.
- * @param options.broadcast    Cluster-wide fan-out (every replica gets a copy).
- *                             Mutually exclusive with `group`.
- * @param options.initialPosition Where a newly created group starts reading. Default `'latest'`.
- *
- * **Subscription model.** Each `@On` becomes its own broker subscription with
- * an auto-derived consumer group `<topic>__<ClassName>_<methodName>` (or
- * `<appName>:<topic>__<ClassName>_<methodName>` if `MessagingModule.configure`
- * provides `appName`). Within one process every handler runs independently:
- * retry, ack/nack, mode/concurrency are isolated per handler.
- *
- * For replicas of the same handler running in N processes, broker round-robins
- * each message to exactly one of the N consumers (load balance scaling).
- *
- * For cluster-wide fan-out (each replica processes its own copy), set
- * `broadcast: true`. For competing-consumers worker pool across multiple
- * handler classes, pass explicit `group: 'pool-name'` (requires
- * `transport.supportsCompetingConsumers === true`).
- *
- * **Multi-topic handlers.** Decorating one method with multiple `@On` works
- * naturally - each decoration creates its own subscription with its own
- * auto-derived group. Useful when a single handler responds to several
- * events whose payloads fit its parameter:
- * ```ts
- * @On(UserCreated)
- * @On(UserUpdated)
- * async syncToCRM(user: User) { ... }
- * // → 2 subscriptions: user.created__SyncService_syncToCRM, user.updated__...
- * ```
- *
+ * @param event The event contract. Its topic is a free-form string; transports do not interpret dots/slashes.
  * @example
  * ```ts
- * @On(UserCreated)                                 // 1 worker, fan-out across handlers
- * @On(CacheInvalidate, { broadcast: true })        // copy to every replica
- * @On(JobQueued, { group: 'workers' })             // explicit competing-consumers pool
- * @On(VideoUploaded, { initialPosition: { since: 60 * 60 * 1000 } }) // a new group picks up the last hour
+ * @On(CacheInvalidate, { broadcast: true }) // copy to every replica
+ * @On(JobQueued, { group: 'workers' })      // competing-consumers pool
  * ```
  */
 export const On: <C extends EventContract<any, any>>(

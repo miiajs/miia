@@ -47,34 +47,14 @@ type StatefulContext = RequestContext & {
 }
 
 /**
- * Streams a `multipart/form-data` body: the handler gets `ctx.parts` (an async
- * iterator over the parts, one consumed at a time) and `ctx.form()` (the whole
- * form buffered into `File`s and strings). Type the handler's context as
- * `MultipartContext` to see both.
- *
- * A non-`multipart/form-data` request is rejected with 400 before the handler
- * runs, whether or not it reads the body, and whatever is left unread is
- * discarded once the handler returns.
- *
- * A `body` schema on the route decorator (`@Post('/x', { body })`) buffers the
- * whole form and validates it as a flat object - text fields as strings (last
- * value wins) next to files under their own names, a single `File` or a
- * `File[]` when the name repeats - which is how a multipart body is described
- * in OpenAPI, so a schema reads as
- * `z.object({ title: z.string(), doc: z.instanceof(File) })`. A failed parse
- * answers 422 with the schema's issues; a successful one replaces the cached
- * form, so `ctx.form<T>()` returns the schema's data and `ctx.parts` throws a
- * `TypeError`. Without a schema the handler picks `ctx.parts` or `ctx.form()`.
- *
- * Body budget: an explicit `bodyLimit` wins; otherwise
- * `maxFileSize * maxFiles + fieldsBudget` becomes the route's limit when both
- * are finite; with neither, a `@BodyLimit` on the route (or its controller)
- * becomes the budget, and without one only the adapter ceiling applies. The
- * route limit belongs to whichever decorator wrote it last, so do not put
- * `@Multipart` and `@BodyLimit` on the same method.
- *
- * On an override in a subclass controller, `@Multipart` replaces the one the
- * handler inherited, options and all.
+ * Streams a `multipart/form-data` body as `ctx.parts` (an async iterator, one
+ * part at a time) or `ctx.form()` (the whole form buffered); type the handler's
+ * context as `MultipartContext`. Any other request gets 400 before the handler
+ * runs. A route `body` schema validates the form as a flat object: fields as
+ * strings, files under their own names, a `File[]` only when a name repeats.
+ * A budget of its own (`bodyLimit`, or one derived from `maxFileSize` and
+ * `maxFiles`) goes into the route's body limit, the slot `@BodyLimit` writes
+ * too, so do not put both on one method.
  */
 export const Multipart = createMethodDecorator<[options?: MultipartOptions]>((_target, context, options = {}) => {
   assertAllowedTypes(options.allowedTypes)

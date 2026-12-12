@@ -25,7 +25,6 @@ export class MemoryStore implements RateLimitStore {
     const backoff = blockBackoff > 1
     const now = Date.now()
 
-    // 1. Periodic sweep of fully-expired entries (keep those with live strike memory).
     if (++this.calls % SWEEP_INTERVAL === 0) {
       for (const [k, entry] of this.store) {
         if (entry.expiresAt <= now && entry.blockExpiresAt <= now && entry.strikesExpireAt <= now) {
@@ -36,7 +35,6 @@ export class MemoryStore implements RateLimitStore {
 
     let entry = this.store.get(key)
 
-    // 2. Currently blocked -> return blocked, do NOT count this hit.
     if (entry && entry.blockExpiresAt > now) {
       return {
         totalHits: entry.hits,
@@ -47,9 +45,8 @@ export class MemoryStore implements RateLimitStore {
       }
     }
 
-    // 3. Block has expired. With backoff and live strike memory, invalidate only the
-    //    window (keep strikes/strikesExpireAt) so the next exceed escalates. Without
-    //    backoff (or once the grace has elapsed) drop the entry entirely (fresh start).
+    // An expired block: with backoff and live strike memory only the window goes, so the next exceed escalates;
+    // otherwise the whole entry goes (fresh start).
     if (entry && entry.blockExpiresAt > 0 && entry.blockExpiresAt <= now) {
       if (backoff && entry.strikesExpireAt > now) {
         entry.expiresAt = 0
@@ -59,13 +56,11 @@ export class MemoryStore implements RateLimitStore {
       }
     }
 
-    // 3b. Strike memory has elapsed -> reset strikes (clean slate, next ban = base).
     if (entry && entry.strikes > 0 && entry.strikesExpireAt <= now) {
       entry.strikes = 0
       entry.strikesExpireAt = 0
     }
 
-    // 4. No entry / window expired -> new window (carry strike memory); otherwise count.
     if (!entry || entry.expiresAt <= now) {
       entry = {
         hits: 1,
@@ -79,8 +74,8 @@ export class MemoryStore implements RateLimitStore {
       entry.hits++
     }
 
-    // 5. Over limit + blocking enabled -> start the block now. This very request
-    //    already reports as blocked with the full block duration as Retry-After.
+    // The block starts on the hit that exceeds: this very request already reports blocked, with the full block
+    // duration as Retry-After.
     if (entry.hits > limit && blockDurationMs > 0 && entry.blockExpiresAt === 0) {
       const blockMs = backoff
         ? Math.min(maxBlockDurationMs, blockDurationMs * blockBackoff ** entry.strikes)
@@ -99,7 +94,6 @@ export class MemoryStore implements RateLimitStore {
       }
     }
 
-    // 6. Normal record.
     return {
       totalHits: entry.hits,
       timeToExpireMs: entry.expiresAt - now,

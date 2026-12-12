@@ -180,11 +180,10 @@ export function createPartStream(req: Request, options: MultipartOptions = {}): 
   }
 
   // ─── Part metadata ─────────────────────────────────────────────
-  // The engine voids a `content-disposition` carrying a character above U+00FF,
-  // so the names - and with them the media type of a part that declares none -
-  // come from our own reading of the raw headers. The engine calls `isFile`
-  // once per part and hands the same `info` to `onFile`/`onField` straight
-  // after, so a single slot carries that reading across the three.
+  // Names and media types come from our own reading of the raw headers (see
+  // `parseContentDisposition()`). The engine calls `isFile` once per part and
+  // hands the same `info` to `onFile`/`onField` straight after, so a single
+  // slot carries that reading across the three.
 
   let readInfo: MP.PartInfo | null = null
   let readMeta: PartMeta = { name: '', mediaType: FIELD_MEDIA_TYPE, named: false }
@@ -212,10 +211,9 @@ export function createPartStream(req: Request, options: MultipartOptions = {}): 
   // ─── Parser callbacks ──────────────────────────────────────────
 
   /**
-   * The engine only refuses an unnamed part when it managed to read
-   * `form-data` out of the disposition, so a part carrying no
-   * `content-disposition` at all - or one it read nothing from - arrives as a
-   * field named `''`. Ours is the only reading that sees it.
+   * The engine refuses an unnamed part only when it read `form-data` out of the
+   * disposition, so a part with none (or a voided one) arrives as a field named
+   * `''`; only our reading catches it.
    */
   function checkDisposition(meta: PartMeta): boolean {
     if (meta.named) return true
@@ -546,13 +544,10 @@ export function createPartStream(req: Request, options: MultipartOptions = {}): 
 }
 
 /**
- * Media type of a part, without its parameters.
- *
- * RFC 7578 leaves `Content-Type` optional on a part and reads an absent one as
- * `text/plain`, or as `application/octet-stream` for a part carrying a
- * filename. The engine applies that same rule to its own reading of
- * `content-disposition`, so a file with a non latin-1 filename and no header of
- * its own comes back as text; ours reads the filename from the raw header.
+ * Media type of a part, without its parameters. RFC 7578 reads an absent
+ * `Content-Type` as `text/plain`, or `application/octet-stream` for a part with
+ * a filename - here the filename of our own reading (see
+ * `parseContentDisposition()`).
  */
 function mediaTypeOf(header: string | string[] | undefined, hasFilename: boolean): string {
   const fallback = hasFilename ? FILE_MEDIA_TYPE : FIELD_MEDIA_TYPE

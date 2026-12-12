@@ -58,8 +58,8 @@ export class MongooseService {
         this.logger.log('Connected to MongoDB')
         return
       } catch (error: any) {
-        // Resource leak fix: close connection if it succeeded but a later
-        // step (model compilation) failed.
+        // A connection that opened before a later step (model compilation)
+        // failed would otherwise stay open.
         if (connection) {
           try {
             await closeConnection(connection)

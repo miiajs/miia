@@ -26,14 +26,14 @@ export const PENDING_PAGE = 50
 /** Max ids per heartbeat `XCLAIM`. */
 export const HEARTBEAT_BATCH = 100
 /**
- * How long a housekeeping channel stays quiet after its first logged failure. 60s: an outage costs a line a minute per
- * channel instead of one per `retryIntervalMs` tick, and a log read mid-outage is never more than a minute stale.
+ * Failure log window of a housekeeping channel. The first failure of a run logs verbatim, then an unchanged cause gets
+ * one line per window with its count: a dead Redis fails every channel every `retryIntervalMs` tick, and a log read
+ * mid-outage is at most a minute stale.
  */
 export const FAILURE_LOG_WINDOW_MS = 60000
 /**
- * Lines one housekeeping channel may emit per window, a changed cause included. 3: a new cause is news and skips the
- * wait, but a detail that never repeats (one embedding a script sha, an id, a timestamp) buys 3 lines a window rather
- * than one a tick.
+ * Lines one housekeeping channel may emit per window. A changed cause (`Connection is closed` -> `NOGROUP`) is news
+ * and skips the wait; the cap keeps a detail that never repeats (a script sha, an id) from logging every tick.
  */
 export const FAILURE_LOG_BURST = 3
 /** Prefix of the per-process liveness key that keeps a broadcast group out of other processes' orphan cleanup. */

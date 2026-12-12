@@ -14,20 +14,12 @@ export interface MultipartOptions {
   /** Max length of a part name. Default: 100. */
   maxFieldNameSize?: number
   /**
-   * Media types a file part may carry - an exact `image/png` or a subtype
-   * wildcard `image/*`. Entries are read the way a part's media type is:
-   * trimmed and lower-cased. Default: anything.
-   *
-   * Only **file** parts are checked. RFC 7578 reads a part that declares no
-   * `Content-Type` as `text/plain`, so a list like `['image/png']` would
-   * otherwise reject the form's ordinary text fields; a file declaring nothing
-   * is compared as `application/octet-stream`. An empty list, or an entry
-   * that is not a type and a subtype (`png`, `image/`), throws a `TypeError`
-   * when the class is defined.
-   *
-   * The check runs at the start of a part, before its body is read, and a part
-   * outside the list ends the request with a `415`. The header is written by
-   * the client, so this is an early refusal, not proof of what the bytes are.
+   * Media types a **file** part may carry: exact (`image/png`) or a subtype
+   * wildcard (`image/*`), trimmed and lower-cased; a file with no
+   * `Content-Type` is compared as `application/octet-stream`. Checked at the
+   * head of a part, so the `415` comes before its body is read; the header is
+   * the client's, so this is an early refusal, not a content check.
+   * Default: anything.
    */
   allowedTypes?: string[]
   /** Budget added to the derived body limit to cover field parts. Default: 64 KiB. */
