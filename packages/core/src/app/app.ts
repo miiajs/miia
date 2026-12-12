@@ -689,7 +689,6 @@ export class Miia {
       if (result instanceof Response) cancelResponseBody(result, bodyOf(res))
       result = undefined
     }
-    if (IS_DENO && res._rawHeaders && !(result instanceof Response)) assertWritableRawHeaders(res)
     let response: Response
     if (result != null && !res._modified && method !== 'HEAD' && !(result instanceof Response)) {
       response = new Response(serialized === UNSERIALIZED ? jsonText(result) : serialized, JSON_RESPONSE_INIT)
@@ -822,7 +821,6 @@ export class Miia {
     const headers = headersOf(ctx.res)
     if (headers === null) return new Response(body, { status, headers: ERROR_HEADERS })
     for (const name of BODY_HEADERS_TO_STRIP) headers.delete(name)
-    if (IS_DENO && ctx.res._rawHeaders) dropUnwritableHeaders(headers)
     headers.set('Content-Type', 'application/json')
     return new Response(body, { status, headers })
   }
@@ -968,33 +966,6 @@ export function denoListenFetch(fetch: FetchHandler, ceiling: number | false): F
  */
 export function assertWritableHeaders(headers: Headers): void {
   for (const [name, value] of headers) headerValue(name, value)
-}
-
-/**
- * A value written through `getHeaders()` gets no check where it is set, so on Deno the headers of `ctx.res` are checked
- * before a response is built from it.
- * @internal Exported for tests, not from the package.
- */
-export function assertWritableRawHeaders(res: ResponseBuilder): void {
-  const headers = headersOf(res)
-  if (headers !== null) assertWritableHeaders(headers)
-}
-
-/**
- * The error response must go out: on Deno a header of `ctx.res` that cannot be written, set through `getHeaders()`, is
- * left out of it.
- * @internal Exported for tests, not from the package.
- */
-export function dropUnwritableHeaders(headers: Headers): void {
-  const unwritable: string[] = []
-  for (const [name, value] of headers) {
-    try {
-      headerValue(name, value)
-    } catch {
-      unwritable.push(name)
-    }
-  }
-  for (const name of unwritable) headers.delete(name)
 }
 
 /**

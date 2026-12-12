@@ -236,7 +236,7 @@ Fluent API available on `ctx.res`:
 ctx.res.status(201).header('X-Custom', 'value').json({ created: true })
 ```
 
-Methods: `status()`, `header()`, `json()`, `text()`, `html()`, `redirect()`, `stream()`, `cookie()`, `deleteCookie()`, `build()`, `getStatus()`, `getHeaders()`.
+Methods: `status()`, `header()`, `json()`, `text()`, `html()`, `redirect()`, `stream()`, `cookie()`, `deleteCookie()`, `build()`, `getStatus()`.
 
 Handlers can also return plain objects (auto-serialized to JSON), `Response` instances, or `null`/`undefined` (empty body, status from `ctx.res`: 200 unless `@Status()` or `ctx.res.status()` changed it; use `@Status(204)` for No Content).
 

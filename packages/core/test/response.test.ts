@@ -89,20 +89,13 @@ describe('ResponseBuilder', () => {
     expect(await response.json()).toEqual({ created: true })
   })
 
-  it('should expose getStatus and getHeaders', () => {
+  it('should expose getStatus() and the headers through headersOf()', () => {
     const builder = new ResponseBuilder().status(404).header('X-Foo', 'bar')
     expect(builder.getStatus()).toBe(404)
-    expect(builder.getHeaders().get('X-Foo')).toBe('bar')
+    expect(headersOf(builder)?.get('X-Foo')).toBe('bar')
   })
 
-  it('getHeaders() marks the response modified and its headers as handed out', () => {
-    const builder = new ResponseBuilder()
-    builder.getHeaders().set('X-Custom', 'v')
-    expect(builder._modified).toBe(true)
-    expect(builder._rawHeaders).toBe(true)
-  })
-
-  it('headersOf() and the writes of the builder itself leave the headers unmarked', () => {
+  it('headersOf() reads the headers without creating them or marking the response modified', () => {
     const builder = new ResponseBuilder()
     expect(headersOf(builder)).toBeNull()
     expect(builder._modified).toBe(false)
@@ -110,7 +103,6 @@ describe('ResponseBuilder', () => {
     builder.json({ a: 1 }).text('t').html('<p></p>').redirect('/next')
     builder.stream(new ReadableStream())
     expect(headersOf(builder)?.get('x-a')).toBe('1')
-    expect(builder._rawHeaders).toBe(false)
   })
 
   it('header() rejects a value with a control character other than tab', () => {
@@ -136,30 +128,30 @@ describe('ResponseBuilder', () => {
     const builder = new ResponseBuilder()
     expect(() => builder.header('X-File', 'a\x7fb')).toThrow(TypeError)
     expect(builder._modified).toBe(false)
-    expect(builder.getHeaders().has('X-File')).toBe(false)
+    expect(headersOf(builder)).toBeNull()
   })
 
   it('a rejected redirect leaves the status as it was', () => {
     const builder = new ResponseBuilder()
     expect(() => builder.redirect('/next\x01')).toThrow(TypeError)
     expect(builder.getStatus()).toBe(200)
-    expect(builder.getHeaders().has('Location')).toBe(false)
+    expect(headersOf(builder)).toBeNull()
   })
 
   it('keeps a tab and latin1 characters as given', () => {
     const builder = new ResponseBuilder().header('X-Name', 'a\tb café').redirect('/a\tb café')
-    expect(builder.getHeaders().get('X-Name')).toBe('a\tb café')
-    expect(builder.getHeaders().get('Location')).toBe('/a\tb café')
+    expect(headersOf(builder)?.get('X-Name')).toBe('a\tb café')
+    expect(headersOf(builder)?.get('Location')).toBe('/a\tb café')
   })
 
   it('leaves trimming of edge whitespace to Headers', () => {
     const builder = new ResponseBuilder().header('X-Value', 'value\r\n')
-    expect(builder.getHeaders().get('X-Value')).toBe('value')
+    expect(headersOf(builder)?.get('X-Value')).toBe('value')
   })
 
   it('stores a number passed as a header value as its string', () => {
     const builder = new ResponseBuilder().header('X-Count', 42 as never)
-    expect(builder.getHeaders().get('X-Count')).toBe('42')
+    expect(headersOf(builder)?.get('X-Count')).toBe('42')
   })
 
   it('redirect() drops a body set before, with the headers that described it', async () => {
