@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import type { CanActivate, ListenInfo, Middleware, RequestContext, ZodLike } from '../src/index.js'
+import type { CanActivate, ListenInfo, Middleware, RequestContext, ResponseClass, ZodLike } from '../src/index.js'
 import {
   BadRequestException,
   Controller,
@@ -2623,6 +2623,331 @@ describe('Miia Application', () => {
       const app = new Miia({ logger: false })
 
       await expect(app.listen(4003)).rejects.toThrow('No runtime detected')
+    })
+
+    describe('the Response class an adapter sets', () => {
+      // What an adapter hands core: Response.prototype in the chain, its instances told apart
+      class AdapterResponse extends Response {}
+      class OtherResponse extends Response {}
+
+      const passThrough: Middleware = (_ctx, next) => next()
+      let own: Response | undefined
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/json')
+        json(_ctx: RequestContext) {
+          return { ok: true }
+        }
+
+        @Get('/text')
+        text(ctx: RequestContext) {
+          ctx.res.text('hi')
+        }
+
+        @Get('/own')
+        ownResponse(_ctx: RequestContext) {
+          own = new Response('own', { status: 201 })
+          return own
+        }
+
+        @Get('/built')
+        built(ctx: RequestContext) {
+          return ctx.res.status(201).text('built').build()
+        }
+
+        @Get('/boom')
+        boom(_ctx: RequestContext) {
+          throw new Error('boom')
+        }
+
+        @Get('/boom-headers')
+        boomWithHeaders(ctx: RequestContext) {
+          ctx.res.header('X-Trace', '1')
+          throw new Error('boom')
+        }
+
+        @Get('/empty')
+        @Status(204)
+        empty(_ctx: RequestContext) {
+          return { dropped: true }
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const newApp = () => new Miia({ logger: false, shutdownHooks: false }).register(M)
+
+      /** listen() through an adapter that sets `responseClass`, or leaves the callback alone; resolves to its fetch. */
+      async function listenWith(app: Miia, responseClass?: ResponseClass): Promise<ListenInfo['fetch']> {
+        let fetch: ListenInfo['fetch'] = () => {
+          throw new Error('the adapter was not called')
+        }
+        await app.listen(4010, (info) => {
+          if (responseClass !== undefined) info.setResponseClass?.(responseClass)
+          fetch = info.fetch
+        })
+        return fetch
+      }
+
+      async function send(fetch: ListenInfo['fetch'], method: string, path: string): Promise<Response> {
+        return fetch(new Request(`http://localhost${path}`, { method }))
+      }
+
+      const isPlatform = (res: Response) => Object.getPrototypeOf(res) === Response.prototype
+
+      it('builds every response of its own with the class from setResponseClass', async () => {
+        const cases: [method: string, path: string, status: number][] = [
+          ['GET', '/json', 200], // inline JSON
+          ['GET', '/text', 200], // a body on ctx.res
+          ['GET', '/missing', 404],
+          ['HEAD', '/missing', 404],
+          ['GET', '/boom', 500], // an error, ctx.res without headers
+          ['GET', '/boom-headers', 500], // and with them
+          ['HEAD', '/json', 200], // HEAD from ctx.res
+          ['HEAD', '/own', 201], // HEAD of a returned Response
+          ['GET', '/empty', 204],
+        ]
+        // Without global middleware a 404 is answered in dispatch, with it by the error handler
+        for (const app of [newApp(), newApp().use(passThrough)]) {
+          const fetch = await listenWith(app, AdapterResponse)
+          for (const [method, path, status] of cases) {
+            const res = await send(fetch, method, path)
+            expect({ method, path, status: res.status, adapter: res instanceof AdapterResponse }).toEqual({
+              method,
+              path,
+              status,
+              adapter: true,
+            })
+          }
+          await app.destroy()
+        }
+      })
+
+      it('ctx.res.build() builds with that class', async () => {
+        const app = newApp()
+        const fetch = await listenWith(app, AdapterResponse)
+        const res = await send(fetch, 'GET', '/built')
+        expect(res).toBeInstanceOf(AdapterResponse)
+        expect(res.status).toBe(201)
+        expect(await res.text()).toBe('built')
+        await app.destroy()
+      })
+
+      it('app.fetch of the same app keeps the platform Response', async () => {
+        const app = newApp()
+        await listenWith(app, AdapterResponse)
+        for (const path of ['/json', '/text', '/built', '/missing', '/boom']) {
+          const res = await app.fetch(new Request(`http://localhost${path}`))
+          expect({ path, platform: isPlatform(res) }).toEqual({ path, platform: true })
+        }
+        await app.destroy()
+      })
+
+      it('a Response the handler builds goes out as it is', async () => {
+        const app = newApp()
+        const fetch = await listenWith(app, AdapterResponse)
+        const res = await send(fetch, 'GET', '/own')
+        expect(res).toBe(own!)
+        expect(isPlatform(res)).toBe(true)
+        expect(await res.text()).toBe('own')
+        await app.destroy()
+      })
+
+      it('an adapter that does not call setResponseClass gets the platform Response', async () => {
+        const app = newApp()
+        const fetch = await listenWith(app)
+        for (const [method, path] of [
+          ['GET', '/json'],
+          ['GET', '/text'],
+          ['GET', '/built'],
+          ['GET', '/missing'],
+          ['GET', '/boom'],
+          ['HEAD', '/json'],
+          ['GET', '/empty'],
+        ] as const) {
+          const res = await send(fetch, method, path)
+          expect({ method, path, platform: isPlatform(res) }).toEqual({ method, path, platform: true })
+        }
+        await app.destroy()
+      })
+
+      it('listen -> destroy -> listen: each listen() builds with the class its own adapter set', async () => {
+        const app = newApp()
+        const first = await listenWith(app, AdapterResponse)
+        expect(await send(first, 'GET', '/json')).toBeInstanceOf(AdapterResponse)
+        await app.destroy()
+
+        const second = await listenWith(app, OtherResponse)
+        expect(await send(second, 'GET', '/json')).toBeInstanceOf(OtherResponse)
+        await app.destroy()
+
+        // Nothing is left over from the listen() before
+        const third = await listenWith(app)
+        expect(isPlatform(await send(third, 'GET', '/json'))).toBe(true)
+        await app.destroy()
+      })
+
+      it('two apps in one process build with the classes of their own adapters', async () => {
+        const one = newApp()
+        const two = newApp()
+        const fetchOne = await listenWith(one, AdapterResponse)
+        const fetchTwo = await listenWith(two, OtherResponse)
+        const [a, b] = await Promise.all([send(fetchOne, 'GET', '/json'), send(fetchTwo, 'GET', '/missing')])
+        expect(a).toBeInstanceOf(AdapterResponse)
+        expect(a).not.toBeInstanceOf(OtherResponse)
+        expect(b).toBeInstanceOf(OtherResponse)
+        expect(b).not.toBeInstanceOf(AdapterResponse)
+        await one.destroy()
+        await two.destroy()
+      })
+    })
+  })
+
+  // A lazy body, as an adapter's LightResponse has, is built on its first read and can throw there
+  describe('a returned Response whose body throws on read', () => {
+    const lazyBody = (init?: ResponseInit): Response =>
+      Object.defineProperty(new Response('x', init), 'body', {
+        get() {
+          throw new TypeError('refused init')
+        },
+      })
+
+    it('HEAD gets the status and headers of the returned Response, without a body', async () => {
+      @Controller('/')
+      class Ctrl {
+        @Get('/')
+        handler(_ctx: RequestContext) {
+          return lazyBody({ status: 201, headers: { 'X-Kept': 'yes' } })
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M)
+      const res = await request(app, 'HEAD', '/')
+      expect(res.status).toBe(201)
+      expect(res.headers.get('x-kept')).toBe('yes')
+      expect(await res.text()).toBe('')
+    })
+
+    it('a middleware that throws after next() gets the 500, and the request scope is closed', async () => {
+      let destroyed = 0
+      const late: Middleware = async (_ctx, next) => {
+        await next()
+        throw new Error('late')
+      }
+
+      @Injectable({ scope: 'request' })
+      class Tracked {
+        onDestroy() {
+          destroyed++
+        }
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/route')
+        @Use(late)
+        route(ctx: RequestContext) {
+          ctx.resolve(Tracked)
+          return lazyBody()
+        }
+
+        @Get('/global')
+        viaGlobal(ctx: RequestContext) {
+          ctx.resolve(Tracked)
+          return lazyBody()
+        }
+      }
+
+      @Module({ controllers: [Ctrl], providers: [Tracked] })
+      class M {}
+
+      // The rejection handler of a route pipeline, and the catch of the global one
+      const routeApp = new Miia({ logger: false }).register(M)
+      const globalApp = new Miia({ logger: false }).register(M).use(late)
+      for (const [app, path] of [
+        [routeApp, '/route'],
+        [globalApp, '/global'],
+      ] as const) {
+        const res = await request(app, 'GET', path)
+        expect({ path, status: res.status }).toEqual({ path, status: 500 })
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(destroyed).toBe(2)
+    })
+
+    it('a body written after the handler returned replaces it', async () => {
+      const replace: Middleware = async (ctx, next) => {
+        await next()
+        ctx.res.json({ replaced: true })
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/route')
+        @Use(replace)
+        route(_ctx: RequestContext) {
+          return lazyBody()
+        }
+
+        @Get('/global')
+        viaGlobal(_ctx: RequestContext) {
+          return lazyBody()
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      for (const [app, path] of [
+        [new Miia({ logger: false }).register(M), '/route'],
+        [new Miia({ logger: false }).register(M).use(replace), '/global'],
+      ] as const) {
+        const res = await request(app, 'GET', path)
+        expect({ path, status: res.status, body: await res.json() }).toEqual({
+          path,
+          status: 200,
+          body: { replaced: true },
+        })
+      }
+    })
+
+    // respond() throws at the end of the request scope, as in the test of a cancelled body above
+    it('respond() throwing: the sync and the async catch of dispatch answer 500', async () => {
+      @Injectable({ scope: 'request' })
+      class Fragile {
+        get onDestroy(): never {
+          throw new Error('no hook')
+        }
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/sync')
+        sync(ctx: RequestContext) {
+          ctx.resolve(Fragile)
+          return lazyBody()
+        }
+
+        @Get('/async')
+        async later(ctx: RequestContext) {
+          await null
+          return this.sync(ctx)
+        }
+      }
+
+      @Module({ controllers: [Ctrl], providers: [Fragile] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M)
+      for (const path of ['/sync', '/async']) {
+        const res = await request(app, 'GET', path)
+        expect({ path, status: res.status }).toEqual({ path, status: 500 })
+      }
     })
   })
 

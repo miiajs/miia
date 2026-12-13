@@ -1,5 +1,6 @@
 import type { CookieOptions } from './cookies.js'
 import { serializeCookie } from './cookies.js'
+import type { ResponseClass } from './types.js'
 
 // What Headers lets through and node:http and Deno refuse to write: C0 controls but tab, and DEL
 const UNWRITABLE = /[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]/
@@ -53,6 +54,12 @@ export class ResponseBuilder {
    * @internal
    */
   _phase: 0 | 1 | 2 = 0
+  /** @internal */
+  _responseClass: ResponseClass
+
+  constructor(responseClass: ResponseClass = Response) {
+    this._responseClass = responseClass
+  }
 
   private ensureHeaders(): Headers {
     return (this._headers ??= new Headers())
@@ -155,7 +162,7 @@ export class ResponseBuilder {
   }
 
   build(): Response {
-    return new Response(this._body, {
+    return new this._responseClass(this._body, {
       status: this._status,
       headers: this._headers ?? undefined,
     })

@@ -200,6 +200,13 @@ export interface RouteDefinition {
 
 // ─── Listen / Server ────────────────────────────────────────────
 
+/**
+ * A class core builds its own responses with. Its instances must be Responses to `instanceof Response` (the
+ * platform's `Response.prototype` in their chain). Its `body` may be built lazily and may throw: core guards the reads
+ * of it on the paths where a response is not sent.
+ */
+export type ResponseClass = new (body?: BodyInit | null, init?: ResponseInit) => Response
+
 export interface ListenInfo {
   port: number
   hostname: string
@@ -212,6 +219,12 @@ export interface ListenInfo {
    * body stream puts the slot on every such request, under `false` too.
    */
   maxBodySize?: number | false
+  /**
+   * Called by an adapter once it listens, with the Response class its writer sends fastest. The `fetch` of this
+   * `listen()` then builds core's own responses with it: a returned value, `ctx.res`, a 404, an error. A Response the
+   * handler builds itself goes out as it is. An adapter that sends every Response alike does not call it.
+   */
+  setResponseClass?: (ResponseClass: ResponseClass) => void
 }
 
 export interface ServerHandle {

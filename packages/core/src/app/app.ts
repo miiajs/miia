@@ -39,6 +39,7 @@ import type {
   Middleware,
   ProviderDefinition,
   RequestContext,
+  ResponseClass,
   ServerHandle,
   Token,
 } from '../types.js'
@@ -240,8 +241,10 @@ export class Miia {
     return this.container.resolve<T>(token)
   }
 
-  fetch = (req: Request, env?: unknown): Response | Promise<Response> => {
-    if (!this.initialized) return this.initAndFetch(req, env)
+  fetch = (req: Request, env?: unknown): Response | Promise<Response> => this.dispatch(req, env, Response)
+
+  private dispatch(req: Request, env: unknown, responseClass: ResponseClass): Response | Promise<Response> {
+    if (!this.initialized) return this.initAndFetch(req, env, responseClass)
 
     const r = req as Request & { _pathname?: string; _search?: string }
     let pathname: string, search: string
@@ -253,7 +256,7 @@ export class Miia {
       pathname = parsed.pathname
       search = parsed.search
     }
-    const ctx = new Context(req, search, env, this.trustProxy, this.container)
+    const ctx = new Context(req, search, env, this.trustProxy, this.container, responseClass)
     const method = req.method
 
     // Global middleware wraps the match too, so it sees a 404 as a NotFoundException
@@ -264,7 +267,7 @@ export class Miia {
     const matched = this.router.match(method, pathname)
     // Nothing can observe a 404 here, so it is answered without building an exception
     if (matched === null) {
-      return new Response(
+      return new responseClass(
         method === 'HEAD' ? null : JSON.stringify(errorBody(404, `Cannot ${method} ${pathname}`)),
         NOT_FOUND_INIT,
       )
@@ -335,7 +338,18 @@ export class Miia {
 
     try {
       if (cb) {
-        const result = await cb({ port, hostname, fetch: this.fetch, logger: this.logger, maxBodySize: ceiling })
+        let responseClass: ResponseClass = Response
+        const fetch = (req: Request, env?: unknown) => this.dispatch(req, env, responseClass)
+        const result = await cb({
+          port,
+          hostname,
+          fetch,
+          logger: this.logger,
+          maxBodySize: ceiling,
+          setResponseClass: (C) => {
+            responseClass = C
+          },
+        })
         if (result && typeof (result as ServerHandle).close === 'function') {
           this.closeServer = () => (result as ServerHandle).close()
         }
@@ -465,9 +479,9 @@ export class Miia {
     }
   }
 
-  private async initAndFetch(req: Request, env?: unknown): Promise<Response> {
+  private async initAndFetch(req: Request, env: unknown, responseClass: ResponseClass): Promise<Response> {
     await this.init()
-    return this.fetch(req, env)
+    return this.dispatch(req, env, responseClass)
   }
 
   // ─── Private ─────────────────────────────────────────────────
@@ -621,11 +635,12 @@ export class Miia {
     }
     let response: Response
     if (result != null && !res._modified && method !== 'HEAD' && !(result instanceof Response)) {
-      response = new Response(serialized === UNSERIALIZED ? jsonText(result) : serialized, JSON_RESPONSE_INIT)
+      response = new res._responseClass(serialized === UNSERIALIZED ? jsonText(result) : serialized, JSON_RESPONSE_INIT)
     } else if (result instanceof Response) {
       if (method === 'HEAD') cancelResponseBody(result)
       if (IS_DENO) assertWritableHeaders(result.headers)
-      response = method === 'HEAD' ? new Response(null, { status: result.status, headers: result.headers }) : result
+      response =
+        method === 'HEAD' ? new res._responseClass(null, { status: result.status, headers: result.headers }) : result
     } else if (isNullBodyStatus(res.getStatus())) {
       response = withoutBody(res)
     } else {
@@ -635,7 +650,7 @@ export class Miia {
       }
       if (method === 'HEAD') {
         cancelBody(bodyOf(res))
-        response = new Response(null, { status: res.getStatus(), headers: headersOf(res) ?? undefined })
+        response = new res._responseClass(null, { status: res.getStatus(), headers: headersOf(res) ?? undefined })
       } else {
         response = res.build()
       }
@@ -741,10 +756,10 @@ export class Miia {
     // copied: the response is the last use of them, only an onDestroy() reaching ctx.res through
     // REQUEST_CONTEXT would see the edit.
     const headers = headersOf(ctx.res)
-    if (headers === null) return new Response(body, { status, headers: ERROR_HEADERS })
+    if (headers === null) return new ctx.res._responseClass(body, { status, headers: ERROR_HEADERS })
     for (const name of BODY_HEADERS_TO_STRIP) headers.delete(name)
     headers.set('Content-Type', 'application/json')
-    return new Response(body, { status, headers })
+    return new ctx.res._responseClass(body, { status, headers })
   }
 }
 
@@ -753,7 +768,7 @@ export class Miia {
 // property assignment in V8; a constructor with fixed field order does not.
 class Context implements RequestContext {
   req: Request
-  res: ResponseBuilder = new ResponseBuilder()
+  res: ResponseBuilder
   params: Record<string, any> = {}
   private _search: string
   private _query: Record<string, string> | null = null
@@ -770,8 +785,16 @@ class Context implements RequestContext {
   /** The handler's result as the pipeline serialized it, for respond(). @internal */
   _serialized: string | typeof UNSERIALIZED = UNSERIALIZED
 
-  constructor(req: Request, search: string, env: unknown, trustProxy: string[] | false, container: Container) {
+  constructor(
+    req: Request,
+    search: string,
+    env: unknown,
+    trustProxy: string[] | false,
+    container: Container,
+    responseClass: ResponseClass,
+  ) {
     this.req = req
+    this.res = new ResponseBuilder(responseClass)
     this._search = search
     this._env = env
     this._trustProxy = trustProxy
@@ -902,8 +925,9 @@ function isNullBodyStatus(status: number): boolean {
 }
 
 /**
- * The body of a returned Response that is not sent, unless it is `keep`. Best effort: under node-server and uws-server
- * `body` builds the real Response, which can refuse an init the light one took (a `statusText` that is not a ByteString).
+ * The body of a returned Response that is not sent, unless it is `keep`. A Response class with a lazy body (an
+ * adapter's `LightResponse`, srvx's `FastResponse`) builds it on first read and can throw there (a `statusText` that is
+ * not a ByteString).
  */
 function cancelResponseBody(response: Response, keep?: unknown): void {
   try {
@@ -925,7 +949,7 @@ function withoutBody(res: ResponseBuilder): Response {
     cancelBody(body)
     if (headers !== null) for (const name of BODY_HEADERS_TO_STRIP) headers.delete(name)
   }
-  return new Response(null, { status: res.getStatus(), headers: headers ?? undefined })
+  return new res._responseClass(null, { status: res.getStatus(), headers: headers ?? undefined })
 }
 
 /** Whether the handler or a middleware already gave the response a body - `_body` is private to ResponseBuilder. */

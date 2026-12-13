@@ -126,6 +126,7 @@ export type {
   RequestContext,
   ConnInfo,
   ListenInfo,
+  ResponseClass,
   ServerHandle,
   ListenAdapter,
 } from './types.js'
