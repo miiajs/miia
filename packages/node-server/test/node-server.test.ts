@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import * as http from 'node:http'
 import * as net from 'node:net'
 import { Miia, type RequestContext } from '@miiajs/core'
-import { serve, type ServerHandle } from '../src/index.js'
+import { LightResponse, serve, type ServerHandle } from '../src/index.js'
 
 function request(
   url: string,
@@ -38,6 +38,7 @@ describe('node-server', () => {
 
   afterEach(async () => {
     if (server) await server.close()
+    server = undefined as any // a test without a server of its own leaves it
   })
 
   // ── GET requests ──────────────────────────────────────────
@@ -243,7 +244,7 @@ describe('node-server', () => {
       server = await serve({
         port,
         fetch: () =>
-          new Response(body, {
+          new LightResponse(body, {
             status: 201,
             headers: { 'X-Custom': 'value', 'Content-Type': 'text/plain' },
           }),
@@ -260,7 +261,7 @@ describe('node-server', () => {
       const port = nextPort++
       server = await serve({
         port,
-        fetch: () => new Response(null, { status: 204 }),
+        fetch: () => new LightResponse(null, { status: 204 }),
       })
 
       const res = await request(`http://localhost:${port}/no-content`)
@@ -272,7 +273,7 @@ describe('node-server', () => {
       const port = nextPort++
       server = await serve({
         port,
-        fetch: () => new Response(new Uint8Array([72, 101, 108, 108, 111])),
+        fetch: () => new LightResponse(new Uint8Array([72, 101, 108, 108, 111])),
       })
 
       const res = await request(`http://localhost:${port}/binary`)
@@ -311,7 +312,7 @@ describe('node-server', () => {
           const headers = new Headers()
           headers.append('Set-Cookie', 'a=1')
           headers.append('Set-Cookie', 'b=2')
-          return new Response('ok', { headers })
+          return new LightResponse('ok', { headers })
         },
       })
 
@@ -324,14 +325,14 @@ describe('node-server', () => {
     })
   })
 
-  // ── LightResponse static methods ─────────────────────────
+  // ── LightResponse ─────────────────────────────────────────
 
-  describe('LightResponse static methods', () => {
-    it('should handle Response.json() with correct content-type', async () => {
+  describe('LightResponse', () => {
+    it('should handle LightResponse.json() with correct content-type', async () => {
       const port = nextPort++
       server = await serve({
         port,
-        fetch: () => Response.json({ ok: true }),
+        fetch: () => LightResponse.json({ ok: true }),
       })
 
       const res = await request(`http://localhost:${port}/json`)
@@ -340,26 +341,48 @@ describe('node-server', () => {
       expect(res.headers['content-type']).toBe('application/json')
     })
 
-    it('should handle Response.redirect()', async () => {
-      const port = nextPort++
-      server = await serve({
-        port,
-        fetch: () => Response.redirect('/new-location'),
-      })
+    it('LightResponse.json() takes a number for its second argument as the status', async () => {
+      const response = LightResponse.json({ ok: true }, 201)
+      expect(response.status).toBe(201)
+      expect(response.headers.get('content-type')).toBe('application/json')
+      expect(await response.json()).toEqual({ ok: true })
+    })
 
-      const res = await new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>(
-        (resolve, reject) => {
-          const req = http.request({ hostname: 'localhost', port, path: '/old', method: 'GET' }, (res) => {
-            let body = ''
-            res.on('data', (chunk: Buffer) => (body += chunk))
-            res.on('end', () => resolve({ status: res.statusCode!, headers: res.headers, body }))
-          })
-          req.on('error', reject)
-          req.end()
-        },
-      )
-      expect(res.status).toBe(302)
-      expect(res.headers['location']).toBe('/new-location')
+    it('a delegated member answers as the platform Response does, from one real Response', async () => {
+      const init = { status: 201, headers: { 'x-a': '1' } }
+      const light = new LightResponse('body', init)
+      expect(await light.text()).toBe(await new Response('body', init).text())
+      expect(light.bodyUsed).toBe(true)
+      await expect(light.text()).rejects.toThrow(TypeError)
+
+      const bytes = new Uint8Array(await new LightResponse('body').arrayBuffer())
+      expect(bytes).toEqual(new Uint8Array(await new Response('body').arrayBuffer()))
+
+      const original = new LightResponse('body', init)
+      const copy = original.clone()
+      expect(copy).not.toBeInstanceOf(LightResponse)
+      expect([copy.status, copy.headers.get('x-a'), await copy.text()]).toEqual([201, '1', 'body'])
+      expect(await original.text()).toBe('body')
+
+      if ('textStream' in Response.prototype) {
+        let text = ''
+        for await (const part of (new LightResponse('body') as any).textStream()) text += part
+        expect(text).toBe('body')
+      }
+    })
+
+    it('is a Response to the types: assigned, returned from fetch, its redirect() the platform one', async () => {
+      const response: Response = new LightResponse('typed')
+      expect(response).toBeInstanceOf(Response)
+      const redirect: Response = LightResponse.redirect('http://localhost/elsewhere', 301)
+      expect(redirect).not.toBeInstanceOf(LightResponse)
+      expect([redirect.status, redirect.headers.get('location')]).toEqual([301, 'http://localhost/elsewhere'])
+
+      const port = nextPort++
+      server = await serve({ port, fetch: () => new LightResponse('typed') })
+      const res = await request(`http://localhost:${port}/`)
+      expect(res.body).toBe('typed')
+      expect(res.headers['content-length']).toBe('5')
     })
   })
 
@@ -769,18 +792,35 @@ describe('node-server', () => {
   // ── Lifecycle ─────────────────────────────────────────────
 
   describe('lifecycle', () => {
-    it('should restore globalThis.Response after close', async () => {
-      const Original = globalThis.Response
+    it('serve() leaves globalThis.Response alone', async () => {
+      const before = Object.getOwnPropertyDescriptor(globalThis, 'Response')
       const port = nextPort++
       server = await serve({
         port,
         fetch: () => new Response('ok'),
       })
 
-      expect(globalThis.Response).not.toBe(Original)
+      expect(Object.getOwnPropertyDescriptor(globalThis, 'Response')).toEqual(before!)
       await server.close()
-      expect(globalThis.Response).toBe(Original)
+      expect(Object.getOwnPropertyDescriptor(globalThis, 'Response')).toEqual(before!)
       server = undefined as any // prevent afterEach double-close
+    })
+
+    it('calls setResponseClass once it listens, with LightResponse', async () => {
+      const port = nextPort++
+      const calls: unknown[] = []
+      const listening: Promise<string>[] = []
+      server = await serve({
+        port,
+        fetch: () => new Response('ok'),
+        setResponseClass: (ResponseClass) => {
+          calls.push(ResponseClass)
+          listening.push(request(`http://localhost:${port}/`).then((res) => res.body))
+        },
+      })
+
+      expect(calls).toEqual([LightResponse])
+      expect(await listening[0]).toBe('ok')
     })
   })
 

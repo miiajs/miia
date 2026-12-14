@@ -5,13 +5,11 @@ import * as net from 'node:net'
 import type { AddressInfo } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Miia } from '@miiajs/core'
-import { type ServeOptions, type ServerHandle, serve } from '../dist/index.js'
+import { LightResponse, type ServeOptions, type ServerHandle, serve } from '../dist/index.js'
 
 // Runs on Node (`bun run test:node-server`): a response node:http refuses to write, or a body whose source fails, has
 // to end in a 500 or a closed connection. A throw that escapes the adapter is an uncaught exception, which fails the
 // test it happens in.
-
-const NativeResponse = globalThis.Response
 
 const handles = new Set<ServerHandle>()
 
@@ -102,12 +100,12 @@ const BODY_500 = JSON.stringify({ statusCode: 500, error: 'Internal Server Error
 
 /** `Headers` takes the value, node:http refuses it (ERR_INVALID_CHAR). */
 function unwritable(status?: number, body: string | null = 'x'): Response {
-  return new Response(body, { status, headers: new Headers({ 'x-a': 'a\x01b', 'x-b': 'ok' }) })
+  return new LightResponse(body, { status, headers: new Headers({ 'x-a': 'a\x01b', 'x-b': 'ok' }) })
 }
 
 /** Answers `/next` as usual and anything else with `respond()`. */
 function serving(respond: () => Response): ServeOptions['fetch'] {
-  return async (req) => (new URL(req.url).pathname === '/next' ? new Response('next') : respond())
+  return async (req) => (new URL(req.url).pathname === '/next' ? new LightResponse('next') : respond())
 }
 
 async function assertNextServed(port: number): Promise<void> {
@@ -133,7 +131,7 @@ function failingAfterOneChunk(): ReadableStream<Uint8Array> {
 describe('a response the adapter cannot write', () => {
   const handlers: [string, ServeOptions['fetch']][] = [
     ['an async handler', serving(() => unwritable())],
-    ['a sync handler', (req) => (new URL(req.url).pathname === '/next' ? new Response('next') : unwritable())],
+    ['a sync handler', (req) => (new URL(req.url).pathname === '/next' ? new LightResponse('next') : unwritable())],
   ]
 
   for (const [name, handler] of handlers) {
@@ -255,19 +253,17 @@ describe('a response the adapter cannot write', () => {
   })
 })
 
-describe('the status of a Response', () => {
-  it('is checked as a real Response checks it', async () => {
-    await start(() => new Response('ok'))
-    assert.notEqual(globalThis.Response, NativeResponse, 'Response was not replaced')
+describe('the status of a LightResponse', () => {
+  it('is checked as a real Response checks it', () => {
     for (const status of [99, 1000, 'abc', '200 OK\r\nx-injected: 1']) {
-      assert.throws(() => new Response('x', { status: status as never }), RangeError, String(status))
+      assert.throws(() => new LightResponse('x', { status: status as never }), RangeError, String(status))
     }
-    assert.equal(new Response('x', { status: '201' as never }).status, 201)
-    assert.equal(new Response('x', { status: 200.7 }).status, 200)
+    assert.equal(new LightResponse('x', { status: '201' as never }).status, 201)
+    assert.equal(new LightResponse('x', { status: 200.7 }).status, 200)
   })
 
   it('a handler that returns a status out of range is answered with a 500', { timeout: 5000 }, async () => {
-    const { port, errors } = await start(serving(() => new Response('x', { status: 99 })))
+    const { port, errors } = await start(serving(() => new LightResponse('x', { status: 99 })))
     const res = await fetch(`http://127.0.0.1:${port}/`)
     assert.equal(res.status, 500)
     assert.equal(await res.text(), BODY_500)
@@ -277,22 +273,20 @@ describe('the status of a Response', () => {
   })
 })
 
-describe('a body under 204, 205 or 304', () => {
-  it('is refused as a real Response refuses it', async () => {
-    await start(() => new Response('ok'))
-    assert.notEqual(globalThis.Response, NativeResponse, 'Response was not replaced')
+describe('a LightResponse body under 204, 205 or 304', () => {
+  it('is refused as a real Response refuses it', () => {
     for (const status of [204, 205, 304]) {
       for (const body of ['x', '', new Uint8Array([1]), new ReadableStream()]) {
-        assert.throws(() => new Response(body, { status }), TypeError, `${status}, ${body.constructor.name}`)
+        assert.throws(() => new LightResponse(body, { status }), TypeError, `${status}, ${body.constructor.name}`)
       }
-      assert.throws(() => Response.json({ a: 1 }, { status }), TypeError, `Response.json(), ${status}`)
-      assert.equal(new Response(null, { status }).status, status)
-      assert.equal(new Response(undefined, { status }).status, status)
+      assert.throws(() => LightResponse.json({ a: 1 }, { status }), TypeError, `LightResponse.json(), ${status}`)
+      assert.equal(new LightResponse(null, { status }).status, status)
+      assert.equal(new LightResponse(undefined, { status }).status, status)
     }
   })
 
   it('a handler that returns one is answered with a 500', { timeout: 5000 }, async () => {
-    const { port, errors } = await start(serving(() => new Response('x', { status: 204 })))
+    const { port, errors } = await start(serving(() => new LightResponse('x', { status: 204 })))
     const res = await fetch(`http://127.0.0.1:${port}/`)
     assert.equal(res.status, 500)
     assert.equal(await res.text(), BODY_500)

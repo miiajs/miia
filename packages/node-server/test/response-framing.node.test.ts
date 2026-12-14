@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import * as net from 'node:net'
 import type { AddressInfo } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { type ServeOptions, type ServerHandle, serve } from '../dist/index.js'
+import { LightResponse, type ServeOptions, type ServerHandle, serve } from '../dist/index.js'
 
 // Runs on Node (`bun run test:node-server`): the adapter frames a response itself, whatever its headers declare. A
 // second request is pipelined behind the first, so a body that disagrees with its framing shows as a second answer
@@ -42,7 +42,7 @@ async function start(respond: ServeOptions['fetch']): Promise<{ port: number; er
     },
   }
   const fetch: ServeOptions['fetch'] = (req) =>
-    new URL(req.url).pathname === '/next' ? new Response('next') : respond(req)
+    new URL(req.url).pathname === '/next' ? new LightResponse('next') : respond(req)
   const handle = await serve({ port, hostname: '127.0.0.1', logger, fetch })
   handles.add(handle)
   return { port, errors }
@@ -238,8 +238,8 @@ const encoder = new TextEncoder()
 
 type Shape = [name: string, make: (headers: Record<string, string>) => HeadersInit]
 
+// The two that LightResponse keeps; anything else becomes Headers in its constructor
 const shapes: Shape[] = [
-  ['an array of pairs', (headers) => Object.entries(headers)],
   ['Headers', (headers) => new Headers(headers)],
   // Capitalised: a plain object is case-sensitive in JS
   [
@@ -301,7 +301,7 @@ describe('an in-memory body and the Content-Length its headers declare', () => {
       ]) {
         it(`${type} ${kind} than declared, ${shapeName}: goes out under its own length`, async () => {
           const { port, errors } = await start(
-            () => new Response(body, { headers: shape({ 'content-length': declared, 'x-a': 'a' }) }),
+            () => new LightResponse(body, { headers: shape({ 'content-length': declared, 'x-a': 'a' }) }),
           )
           const first = assertBothIntact(await exchange(port))
           assert.deepEqual(lengthsOf(first), ['10'])
@@ -315,7 +315,7 @@ describe('an in-memory body and the Content-Length its headers declare', () => {
   for (const [shapeName, shape] of shapes) {
     it(`a Transfer-Encoding header, ${shapeName}: not forwarded, the body goes out under its own length`, async () => {
       const { port } = await start(
-        () => new Response('0123456789', { headers: shape({ 'transfer-encoding': 'chunked' }) }),
+        () => new LightResponse('0123456789', { headers: shape({ 'transfer-encoding': 'chunked' }) }),
       )
       const first = assertBothIntact(await exchange(port))
       assert.deepEqual(codingsOf(first), [])
@@ -331,7 +331,7 @@ describe('a response with a null body', () => {
       it(`without a declared length${coding ? ', with Transfer-Encoding' : ''}, ${shapeName}: framed, the connection kept`, async () => {
         const headers: Record<string, string> = { location: '/x/' }
         if (coding) headers['transfer-encoding'] = 'chunked'
-        const { port } = await start(() => new Response(null, { status: 301, headers: shape(headers) }))
+        const { port } = await start(() => new LightResponse(null, { status: 301, headers: shape(headers) }))
         const first = assertBothIntact(await exchange(port))
         assert.equal(first.status, 301)
         assert.equal(first.body, '')
@@ -340,7 +340,7 @@ describe('a response with a null body', () => {
 
     for (const declared of ['0', '10', 'abc']) {
       it(`a declared length of ${declared} on a 200, ${shapeName}: goes out as 0`, async () => {
-        const { port } = await start(() => new Response(null, { headers: shape({ 'content-length': declared }) }))
+        const { port } = await start(() => new LightResponse(null, { headers: shape({ 'content-length': declared }) }))
         const first = assertBothIntact(await exchange(port))
         assert.equal(first.status, 200)
         assert.deepEqual(lengthsOf(first), ['0'])
@@ -351,7 +351,7 @@ describe('a response with a null body', () => {
 
     it(`a declared length on a 204, ${shapeName}: not forwarded`, async () => {
       const { port } = await start(
-        () => new Response(null, { status: 204, headers: shape({ 'content-length': '10' }) }),
+        () => new LightResponse(null, { status: 204, headers: shape({ 'content-length': '10' }) }),
       )
       const first = assertBothIntact(await exchange(port))
       assert.equal(first.status, 204)
@@ -360,7 +360,7 @@ describe('a response with a null body', () => {
 
     it(`a declared length on a 304, ${shapeName}: goes out as set`, async () => {
       const { port } = await start(
-        () => new Response(null, { status: 304, headers: shape({ 'content-length': '10' }) }),
+        () => new LightResponse(null, { status: 304, headers: shape({ 'content-length': '10' }) }),
       )
       const first = assertBothIntact(await exchange(port))
       assert.equal(first.status, 304)
@@ -368,7 +368,7 @@ describe('a response with a null body', () => {
     })
 
     it(`a declared length on a HEAD answer, ${shapeName}: goes out as set`, async () => {
-      const { port } = await start(() => new Response(null, { headers: shape({ 'content-length': '10' }) }))
+      const { port } = await start(() => new LightResponse(null, { headers: shape({ 'content-length': '10' }) }))
       const first = assertBothIntact(await exchange(port, 'HEAD'))
       assert.deepEqual(lengthsOf(first), ['10'])
     })
@@ -376,15 +376,15 @@ describe('a response with a null body', () => {
     it(`a malformed declared length on a HEAD answer and a 304, ${shapeName}: not forwarded`, async () => {
       const { port } = await start((req) =>
         req.method === 'HEAD'
-          ? new Response(null, { headers: shape({ 'content-length': '1e3' }) })
-          : new Response(null, { status: 304, headers: shape({ 'content-length': '-1' }) }),
+          ? new LightResponse(null, { headers: shape({ 'content-length': '1e3' }) })
+          : new LightResponse(null, { status: 304, headers: shape({ 'content-length': '-1' }) }),
       )
       assert.deepEqual(lengthsOf(assertBothIntact(await exchange(port, 'HEAD'))), [])
       assert.deepEqual(lengthsOf(assertBothIntact(await exchange(port))), [])
     })
   }
 
-  it('Response.redirect(): framed, the connection kept', async () => {
+  it('Response.redirect() of the platform: framed, the connection kept', async () => {
     const { port } = await start(() => Response.redirect('http://localhost/elsewhere', 302))
     const first = assertBothIntact(await exchange(port))
     assert.equal(first.status, 302)
@@ -395,11 +395,58 @@ describe('a response with a null body', () => {
 describe('an in-memory body on a HEAD answer', () => {
   for (const [shapeName, shape] of shapes) {
     it(`with a declared length, ${shapeName}: the declared length goes out as set`, async () => {
-      const { port } = await start(() => new Response('0123456789', { headers: shape({ 'content-length': '100' }) }))
+      const { port } = await start(
+        () => new LightResponse('0123456789', { headers: shape({ 'content-length': '100' }) }),
+      )
       const first = assertBothIntact(await exchange(port, 'HEAD'))
       assert.deepEqual(lengthsOf(first), ['100'])
     })
   }
+})
+
+describe('init.headers in another form: turned into Headers by the constructor', () => {
+  const forms: Shape[] = [
+    ['an array of pairs', (headers) => Object.entries(headers)],
+    ['a Map', (headers) => new Map(Object.entries(headers)) as unknown as HeadersInit],
+    ['an iterator', (headers) => new Map(Object.entries(headers)).entries() as unknown as HeadersInit],
+  ]
+
+  for (const [name, form] of forms) {
+    it(`${name}: its headers go out, the body under its own length`, async () => {
+      const { port } = await start(
+        () => new LightResponse('0123456789', { headers: form({ 'content-length': '4', 'x-a': 'a' }) }),
+      )
+      const first = assertBothIntact(await exchange(port))
+      assert.deepEqual(lengthsOf(first), ['10'])
+      assert.deepEqual(
+        first.headers.filter(([name]) => name === 'x-a'),
+        [['x-a', 'a']],
+      )
+      assert.equal(first.body, '0123456789')
+    })
+  }
+
+  it('the headers of the request: they go out', async () => {
+    const { port } = await start((req) => new LightResponse('0123456789', { headers: req.headers }))
+    const first = assertBothIntact(await exchange(port))
+    assert.deepEqual(
+      first.headers.filter(([name]) => name === 'host'),
+      [['host', 'localhost']],
+    )
+    assert.deepEqual(lengthsOf(first), ['10'])
+  })
+
+  it('an iterator, read once: the real Response gets the headers too', () => {
+    const light = new LightResponse('x', { headers: new Map([['x-a', 'a']]).entries() as unknown as HeadersInit })
+    assert.equal(light.headers.get('x-a'), 'a')
+    assert.equal(light.clone().headers.get('x-a'), 'a')
+  })
+
+  it('a value Headers refuses, in an array of pairs: a TypeError from the constructor', () => {
+    for (const value of ['a\r\nb', 'a\nb', 'a\0b']) {
+      assert.throws(() => new LightResponse('x', { headers: [['x-a', value]] }), TypeError, JSON.stringify(value))
+    }
+  })
 })
 
 describe('a streamed body under a declared Content-Length', () => {

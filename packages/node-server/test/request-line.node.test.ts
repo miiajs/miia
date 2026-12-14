@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import * as net from 'node:net'
 import type { AddressInfo } from 'node:net'
 import { Miia } from '@miiajs/core'
-import { type ServerHandle, serve } from '../dist/index.js'
+import { LightResponse, type ServerHandle, serve } from '../dist/index.js'
 
 // Runs on Node (`bun run test:node-server`): the method and the target of a request come from Node's parser, which
 // hands on a TRACE that Node's own Request refuses.
@@ -51,7 +51,7 @@ async function exchange(port: number, head: string): Promise<{ status: number; b
 
 describe('a method a Request cannot carry', () => {
   it('reaches the app, as on Bun and Deno', async () => {
-    const { port } = await start((req) => new Response(req.method))
+    const { port } = await start((req) => new LightResponse(req.method))
     const res = await exchange(port, 'TRACE / HTTP/1.1\r\nHost: localhost\r\n')
     assert.equal(res.status, 200)
     assert.equal(res.body, 'TRACE')
@@ -66,8 +66,9 @@ describe('a Host header with more than a host in it', () => {
     const app = new Miia({ logger: false })
     app.addRoute('GET', '/admin/public', () => ({ route: 'admin' }))
     app.addRoute('GET', '/public', () => ({ route: 'public' }))
-    await app.init()
-    const { port } = await start(app.fetch)
+    const port = await freePort()
+    await app.listen(port, '127.0.0.1', serve)
+    handles.add({ close: () => app.destroy() })
 
     for (const host of hosts) {
       const res = await exchange(port, `GET /public HTTP/1.1\r\nHost: ${host}\r\n`)
