@@ -7,14 +7,11 @@ import type { AddressInfo } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { gzipSync } from 'node:zlib'
 import { Miia } from '@miiajs/core'
-import { serve } from '../dist/index.js'
+import { LightResponse, serve } from '../dist/index.js'
 
-// `Response` is the adapter's LightResponse while a server is up, so what `fetch()` and `clone()` return is a response
-// of the platform's class. The upstream is a node:http server; one it never stops writing to shows whether the body of
-// a passed-on `fetch()` is cancelled.
-
-// The platform's class, before any serve() replaces the global
-const Real = globalThis.Response
+// What `fetch()` and `clone()` return, and a Response a handler builds itself, are of the platform's class and go out
+// through the uncached path; LightResponse hands the rest of the platform's members to one. The upstream is a node:http
+// server; one it never stops writing to shows whether the body of a passed-on `fetch()` is cancelled.
 
 type Handle = Awaited<ReturnType<typeof serve>>
 
@@ -179,7 +176,7 @@ describe('a response of the platform class returned through core', () => {
 
   it('clone(): its status and body', async () => {
     const { port } = await startApp((app) =>
-      app.addRoute('GET', '/clone', () => new Response('cloned body', { status: 202 }).clone()),
+      app.addRoute('GET', '/clone', () => new LightResponse('cloned body', { status: 202 }).clone()),
     )
     const res = await request(port, 'GET', '/clone')
     assert.deepEqual({ status: res.status, body: res.body }, { status: 202, body: 'cloned body' })
@@ -245,63 +242,173 @@ describe('a response of the platform class returned through core', () => {
   })
 })
 
-describe('instanceof Response', () => {
-  it('holds for the platform responses and the adapter ones, not for anything else, until close()', async () => {
+describe('serve() and the Response class', () => {
+  it('serve() leaves globalThis.Response alone', async () => {
+    const before = Object.getOwnPropertyDescriptor(globalThis, 'Response')
     const port = await freePort()
     const handle = await serve({ port, hostname: '127.0.0.1', fetch: () => new Response('served') })
     handles.add(handle)
-    assert.notEqual(globalThis.Response, Real)
-
-    const real = new Real('real')
-    const light = new Response('light')
-    const cloned = light.clone()
-    const fetched = await fetch(`http://127.0.0.1:${port}/`)
-    assert.equal(await fetched.text(), 'served')
-    const instances: [string, unknown][] = [
-      ['a real response', real],
-      ['a cloned response', cloned],
-      ['a fetched response', fetched],
-      ['a light response', light],
-    ]
-    for (const [name, value] of instances) assert.ok(value instanceof Response, name)
-
-    const others: [string, unknown][] = [
-      ['{}', {}],
-      ['null', null],
-      ['undefined', undefined],
-      ['a number', 0],
-      ['a string', 'response'],
-      ['a symbol', Symbol('response')],
-      ['a function', () => {}],
-      ['a null-prototype object', Object.create(null)],
-    ]
-    for (const [name, value] of others) assert.ok(!(value instanceof Response), name)
-
-    class Sub extends Response {}
-    const sub = new Sub('sub')
-    assert.ok(!(real instanceof Sub), 'a subclass claims a real response')
-    assert.ok(!(fetched instanceof Sub), 'a subclass claims a fetched response')
-    assert.ok(sub instanceof Sub)
-    assert.ok(sub instanceof Response)
+    assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis, 'Response'), before)
+    assert.equal((await request(port, 'GET', '/')).body, 'served')
 
     handles.delete(handle)
     await handle.close()
-    assert.equal(globalThis.Response, Real)
+    assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis, 'Response'), before)
+  })
+
+  it('calls setResponseClass once it listens, with LightResponse, which core then builds its own with', async () => {
+    const port = await freePort()
+    const calls: unknown[] = []
+    let answered: Promise<string> | undefined
+    const handle = await serve({
+      port,
+      hostname: '127.0.0.1',
+      fetch: () => new Response('served'),
+      setResponseClass: (ResponseClass) => {
+        calls.push(ResponseClass)
+        answered = request(port, 'GET', '/').then((res) => res.body)
+      },
+    })
+    handles.add(handle)
+    assert.deepEqual(calls, [LightResponse])
+    assert.equal(await answered, 'served')
+
+    let built: Response | undefined
+    const { port: appPort } = await startApp((app) =>
+      app.addRoute('GET', '/built', (ctx) => {
+        built = ctx.res.text('built').build()
+        return built
+      }),
+    )
+    const res = await request(appPort, 'GET', '/built')
+    assert.ok(built instanceof LightResponse)
+    assert.deepEqual({ length: res.headers['content-length'], body: res.body }, { length: '5', body: 'built' })
+  })
+
+  it("a handler's own Response goes out as the platform has it, a LightResponse from its cache", async () => {
+    const { port } = await startApp((app) => {
+      app.addRoute('GET', '/own', () => new Response('abc'))
+      app.addRoute('GET', '/light', () => new LightResponse('abc'))
+    })
+    const framing = (res: Awaited<ReturnType<typeof request>>) => ({
+      length: res.headers['content-length'],
+      coding: res.headers['transfer-encoding'],
+      type: res.headers['content-type'],
+      body: res.body,
+    })
+    assert.deepEqual(framing(await request(port, 'GET', '/own')), {
+      length: undefined,
+      coding: 'chunked',
+      type: 'text/plain;charset=UTF-8',
+      body: 'abc',
+    })
+    assert.deepEqual(framing(await request(port, 'GET', '/light')), {
+      length: '3',
+      coding: undefined,
+      type: undefined,
+      body: 'abc',
+    })
   })
 })
 
-describe('Response.json() and a null body as the platform has them', () => {
-  it('Response.json() keeps a Content-Type the caller set, and it goes out with it', async () => {
+describe('LightResponse', () => {
+  it('a delegated member answers as the platform Response does, from one real Response', async () => {
+    for (const key of Object.getOwnPropertyNames(Response.prototype)) {
+      assert.ok(Object.hasOwn(LightResponse.prototype, key), `${key} is not a member of its own`)
+    }
+    assert.equal(Object.prototype.toString.call(new LightResponse('body')), '[object Response]')
+
+    const init = { status: 201, headers: { 'x-a': '1' } }
+    const light = new LightResponse('body', init)
+    assert.equal(await light.text(), await new Response('body', init).text())
+    assert.equal(light.bodyUsed, true)
+    await assert.rejects(async () => light.text(), TypeError)
+
+    assert.deepEqual(
+      new Uint8Array(await new LightResponse('body').arrayBuffer()),
+      new Uint8Array(await new Response('body').arrayBuffer()),
+    )
+
+    const original = new LightResponse('body', init)
+    const copy = original.clone()
+    assert.ok(!(copy instanceof LightResponse))
+    assert.deepEqual([copy.status, copy.headers.get('x-a'), await copy.text()], [201, '1', 'body'])
+    assert.equal(await original.text(), 'body')
+
+    if ('textStream' in Response.prototype) {
+      let text = ''
+      for await (const part of (new LightResponse('body') as any).textStream()) text += part
+      assert.equal(text, 'body')
+    }
+  })
+
+  it('answers its own members without the real Response, which refuses this statusText', () => {
+    const light = new LightResponse('x', { statusText: 'Ā', headers: { 'x-a': '1' } })
+    assert.deepEqual(
+      [light.status, light.ok, light.headers.get('x-a'), light.bodyUsed, light.type, light.url, light.redirected],
+      [200, true, '1', false, 'default', '', false],
+    )
+    assert.throws(() => light.text(), TypeError)
+  })
+
+  it('an undefined body is cached: the real Response, which refuses this statusText, is never built', async () => {
     const port = await freePort()
     const handle = await serve({
       port,
       hostname: '127.0.0.1',
-      fetch: () => Response.json({ a: 1 }, { headers: { 'content-type': 'application/vnd.api+json' } }),
+      logger: { error() {} },
+      fetch: (req) =>
+        new URL(req.url).pathname === '/204'
+          ? new LightResponse(undefined, { status: 204, statusText: 'Ā' })
+          : new LightResponse(undefined, { statusText: 'Ā', headers: { 'x-a': '1' } }),
     })
     handles.add(handle)
-    assert.notEqual(globalThis.Response, Real)
+    const res = await request(port, 'GET', '/')
+    assert.deepEqual(
+      { status: res.status, header: res.headers['x-a'], body: res.body },
+      { status: 200, header: '1', body: '' },
+    )
+    assert.equal((await request(port, 'GET', '/204')).status, 204)
+  })
 
-    assert.equal(Response.json({ a: 1 }).headers.get('content-type'), 'application/json')
+  it('loaded under a foreign Response class: the members up its chain are delegated too, its own first', async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'Response')!
+    // What another adapter in the process may leave global: a class whose own prototype has text() only
+    class Foreign extends Response {
+      text(): Promise<string> {
+        return Promise.resolve('foreign')
+      }
+    }
+    Object.defineProperty(globalThis, 'Response', { ...descriptor, value: Foreign })
+    let loaded: typeof import('../dist/index.js')
+    try {
+      loaded = await import(new URL('../dist/index.js?foreign', import.meta.url).href)
+    } finally {
+      Object.defineProperty(globalThis, 'Response', descriptor)
+    }
+    const Light = loaded.LightResponse
+    assert.notEqual(Light, LightResponse)
+    assert.equal(await new Light('abc').text(), 'foreign')
+    if ('bytes' in Response.prototype) assert.deepEqual([...(await new Light('abc').bytes())], [97, 98, 99])
+    if ('textStream' in Response.prototype) {
+      let text = ''
+      for await (const part of (new Light('abc') as any).textStream()) text += part
+      assert.equal(text, 'abc')
+    }
+  })
+})
+
+describe('LightResponse.json() and a null body as the platform has them', () => {
+  it('LightResponse.json() keeps a Content-Type the caller set, and it goes out with it', async () => {
+    const port = await freePort()
+    const handle = await serve({
+      port,
+      hostname: '127.0.0.1',
+      fetch: () => LightResponse.json({ a: 1 }, { headers: { 'content-type': 'application/vnd.api+json' } }),
+    })
+    handles.add(handle)
+
+    assert.equal(LightResponse.json({ a: 1 }).headers.get('content-type'), 'application/json')
     const inits: [string, ResponseInit | undefined][] = [
       ['no init', undefined],
       ['no headers', { status: 201 }],
@@ -312,9 +419,11 @@ describe('Response.json() and a null body as the platform has them', () => {
       ['an empty type', { headers: { 'content-type': '' } }],
     ]
     for (const [name, init] of inits) {
-      const expected = Real.json({ a: 1 }, init).headers.get('content-type')
-      assert.equal(Response.json({ a: 1 }, init).headers.get('content-type'), expected, name)
+      const expected = Response.json({ a: 1 }, init).headers.get('content-type')
+      assert.equal(LightResponse.json({ a: 1 }, init).headers.get('content-type'), expected, name)
     }
+    // As Bun's Response.json() takes it; Node's refuses a number
+    assert.equal(LightResponse.json({ a: 1 }, 201).status, 201)
 
     const res = await request(port, 'GET', '/')
     assert.deepEqual(
@@ -323,30 +432,26 @@ describe('Response.json() and a null body as the platform has them', () => {
     )
   })
 
-  it('Response.json() of a value JSON cannot hold throws a TypeError', async () => {
-    const port = await freePort()
-    handles.add(await serve({ port, hostname: '127.0.0.1', fetch: () => new Response('ok') }))
-    assert.notEqual(globalThis.Response, Real)
+  it('LightResponse.json() of a value JSON cannot hold throws a TypeError', () => {
     const values: [string, unknown][] = [
       ['undefined', undefined],
       ['a function', () => {}],
       ['a symbol', Symbol('x')],
     ]
     for (const [name, value] of values) {
-      assert.throws(() => Real.json(value), TypeError, `the platform, ${name}`)
-      assert.throws(() => Response.json(value), TypeError, name)
+      assert.throws(() => Response.json(value), TypeError, `the platform, ${name}`)
+      assert.throws(() => LightResponse.json(value), TypeError, name)
     }
   })
 
   it('a null body is null, and GET and HEAD of a response with one are answered', async () => {
     const { port } = await startApp((app) =>
-      app.addRoute('GET', '/empty', () => new Response(null, { headers: { 'x-empty': '1' } })),
+      app.addRoute('GET', '/empty', () => new LightResponse(null, { headers: { 'x-empty': '1' } })),
     )
-    assert.equal(new Response(null).body, null)
-    assert.equal(new Response().body, null)
-    assert.equal(new Response(undefined, { status: 204 }).body, null)
-    assert.equal(Response.redirect('/elsewhere').body, null)
-    assert.ok(new Response('x').body instanceof ReadableStream)
+    assert.equal(new LightResponse(null).body, null)
+    assert.equal(new LightResponse().body, null)
+    assert.equal(new LightResponse(undefined, { status: 204 }).body, null)
+    assert.ok(new LightResponse('x').body instanceof ReadableStream)
     for (const method of ['GET', 'HEAD']) {
       const res = await request(port, method, '/empty')
       assert.deepEqual(
@@ -361,7 +466,7 @@ describe('Response.json() and a null body as the platform has them', () => {
 describe('a status uws-server cannot write', () => {
   it("Response.error() of the platform class: the adapter's 500, logged, and the connection carries on", async () => {
     const { port, errors } = await startApp((app) => {
-      app.addRoute('GET', '/error', () => Real.error())
+      app.addRoute('GET', '/error', () => Response.error())
       app.addRoute('GET', '/next', () => ({ next: true }))
     })
     const { received } = await exchange(port, ['/error', '/next'], /\{"next":true\}/)

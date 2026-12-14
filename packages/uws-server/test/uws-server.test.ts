@@ -5,7 +5,7 @@ import * as http from 'node:http'
 import * as net from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Miia, PayloadTooLargeException } from '@miiajs/core'
-import { serve } from '../dist/index.js'
+import { LightResponse, serve } from '../dist/index.js'
 
 function request(
   url: string,
@@ -147,6 +147,7 @@ describe('uws-server', () => {
 
   afterEach(async () => {
     if (server) await server.close()
+    server = undefined as any // a test without a server of its own leaves it
   })
 
   // ── GET requests ──────────────────────────────────────────
@@ -344,7 +345,7 @@ describe('uws-server', () => {
 
     it('should report the length of a body it does not send', async () => {
       const port = nextPort++
-      server = await serve({ port, fetch: () => new Response('hello') })
+      server = await serve({ port, fetch: () => new LightResponse('hello') })
 
       const received = await exchange(port, HEAD_THEN_GET, /HTTP\/1\.1[\s\S]*HTTP\/1\.1[\s\S]*\r\n\r\nhello$/)
       const [head, rest] = splitHead(received)
@@ -395,7 +396,7 @@ describe('uws-server', () => {
       const payload = 'привіт 🇺🇦'
       server = await serve({
         port,
-        fetch: () => new Response(payload),
+        fetch: () => new LightResponse(payload),
       })
 
       const res = await request(`http://localhost:${port}/utf8`)
@@ -410,7 +411,7 @@ describe('uws-server', () => {
       server = await serve({
         port,
         fetch: () =>
-          new Response('created', {
+          new LightResponse('created', {
             status: 201,
             headers: { 'X-Custom': 'value', 'Content-Type': 'text/plain' },
           }),
@@ -426,7 +427,7 @@ describe('uws-server', () => {
       const port = nextPort++
       server = await serve({
         port,
-        fetch: () => new Response(null, { status: 204 }),
+        fetch: () => new LightResponse(null, { status: 204 }),
       })
 
       const res = await request(`http://localhost:${port}/no-content`)
@@ -438,7 +439,7 @@ describe('uws-server', () => {
       const port = nextPort++
       server = await serve({
         port,
-        fetch: () => new Response(new Uint8Array([72, 101, 108, 108, 111])),
+        fetch: () => new LightResponse(new Uint8Array([72, 101, 108, 108, 111])),
       })
 
       const res = await request(`http://localhost:${port}/binary`)
@@ -477,7 +478,7 @@ describe('uws-server', () => {
           const headers = new Headers()
           headers.append('Set-Cookie', 'a=1')
           headers.append('Set-Cookie', 'b=2')
-          return new Response('ok', { headers })
+          return new LightResponse('ok', { headers })
         },
       })
 
@@ -509,7 +510,7 @@ describe('uws-server', () => {
             })
             return new Response(body, { headers })
           }
-          return new Response('text', { headers })
+          return new LightResponse('text', { headers })
         },
       })
 
@@ -528,14 +529,14 @@ describe('uws-server', () => {
     })
   })
 
-  // ── LightResponse static methods ──────────────────────────
+  // ── LightResponse ─────────────────────────────────────────
 
-  describe('LightResponse static methods', () => {
-    it('should handle Response.json() with correct content-type', async () => {
+  describe('LightResponse', () => {
+    it('should handle LightResponse.json() with correct content-type', async () => {
       const port = nextPort++
       server = await serve({
         port,
-        fetch: () => Response.json({ ok: true }),
+        fetch: () => LightResponse.json({ ok: true }),
       })
 
       const res = await request(`http://localhost:${port}/json`)
@@ -544,27 +545,25 @@ describe('uws-server', () => {
       assert.equal(res.headers['content-type'], 'application/json')
     })
 
-    it('should handle Response.redirect()', async () => {
-      const port = nextPort++
-      server = await serve({
-        port,
-        fetch: () => Response.redirect('/new-location'),
-      })
+    it('LightResponse.json() takes a number for its second argument as the status', async () => {
+      const response = LightResponse.json({ ok: true }, 201)
+      assert.equal(response.status, 201)
+      assert.equal(response.headers.get('content-type'), 'application/json')
+      assert.deepEqual(await response.json(), { ok: true })
+    })
 
-      // Use raw http.request to prevent auto-follow redirects
-      const res = await new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>(
-        (resolve, reject) => {
-          const req = http.request({ hostname: 'localhost', port, path: '/old', method: 'GET' }, (res) => {
-            let body = ''
-            res.on('data', (chunk: Buffer) => (body += chunk))
-            res.on('end', () => resolve({ status: res.statusCode!, headers: res.headers, body }))
-          })
-          req.on('error', reject)
-          req.end()
-        },
-      )
-      assert.equal(res.status, 302)
-      assert.equal(res.headers['location'], '/new-location')
+    it('is a Response to the types: assigned, returned from fetch, its redirect() the platform one', async () => {
+      const response: Response = new LightResponse('typed')
+      assert.ok(response instanceof Response)
+      const redirect: Response = LightResponse.redirect('http://localhost/elsewhere', 301)
+      assert.ok(!(redirect instanceof LightResponse))
+      assert.deepEqual([redirect.status, redirect.headers.get('location')], [301, 'http://localhost/elsewhere'])
+
+      const port = nextPort++
+      server = await serve({ port, fetch: () => new LightResponse('typed') })
+      const res = await request(`http://localhost:${port}/`)
+      assert.equal(res.body, 'typed')
+      assert.equal(res.headers['content-length'], '5')
     })
   })
 
@@ -725,38 +724,28 @@ describe('uws-server', () => {
       assert.equal(body.message, 'Internal Server Error')
     })
 
-    it('should check the status of a Response as a real Response does', async () => {
-      const native = globalThis.Response
-      const port = nextPort++
-      server = await serve({ port, fetch: () => new Response('ok') })
-
-      assert.notEqual(globalThis.Response, native)
-      assert.throws(() => new Response('x', { status: 99 }), RangeError)
-      assert.throws(() => new Response('x', { status: '200 OK\r\nx-injected: 1' as never }), RangeError)
-      assert.equal(new Response('x', { status: '201' as never }).status, 201)
+    it('should check the status of a LightResponse as a real Response does', () => {
+      assert.throws(() => new LightResponse('x', { status: 99 }), RangeError)
+      assert.throws(() => new LightResponse('x', { status: '200 OK\r\nx-injected: 1' as never }), RangeError)
+      assert.equal(new LightResponse('x', { status: '201' as never }).status, 201)
     })
 
-    it('should refuse a body under 204, 205 or 304 as a real Response does', async () => {
-      const native = globalThis.Response
-      const port = nextPort++
-      server = await serve({ port, fetch: () => new Response('ok') })
-
-      assert.notEqual(globalThis.Response, native)
+    it('should refuse a LightResponse body under 204, 205 or 304 as a real Response does', () => {
       for (const status of [204, 205, 304]) {
         for (const body of ['x', '', new Uint8Array([1]), new ReadableStream()]) {
-          assert.throws(() => new Response(body, { status }), TypeError, `${status}, ${body.constructor.name}`)
+          assert.throws(() => new LightResponse(body, { status }), TypeError, `${status}, ${body.constructor.name}`)
         }
-        assert.throws(() => Response.json({ a: 1 }, { status }), TypeError, `Response.json(), ${status}`)
-        assert.equal(new Response(null, { status }).status, status)
-        assert.equal(new Response(undefined, { status }).status, status)
+        assert.throws(() => LightResponse.json({ a: 1 }, { status }), TypeError, `LightResponse.json(), ${status}`)
+        assert.equal(new LightResponse(null, { status }).status, status)
+        assert.equal(new LightResponse(undefined, { status }).status, status)
       }
     })
 
-    it('should return 500 when handler builds a Response with a status line in its status', async () => {
+    it('should return 500 when handler builds a LightResponse with a status line in its status', async () => {
       const port = nextPort++
       server = await serve({
         port,
-        fetch: () => new Response('ok', { status: '200 OK\r\nx-injected: 1' as never }),
+        fetch: () => new LightResponse('ok', { status: '200 OK\r\nx-injected: 1' as never }),
       })
 
       const { socket, readResponse } = await connectRaw(port)
@@ -771,11 +760,11 @@ describe('uws-server', () => {
       }
     })
 
-    it('should return 500 when handler builds a Response with a status out of range', async () => {
+    it('should return 500 when handler builds a LightResponse with a status out of range', async () => {
       const port = nextPort++
       server = await serve({
         port,
-        fetch: () => new Response('x', { status: 99 }),
+        fetch: () => new LightResponse('x', { status: 99 }),
       })
 
       const res = await request(`http://localhost:${port}/status`)
@@ -838,7 +827,7 @@ describe('uws-server', () => {
           if (new URL(req.url).pathname === '/next') return new Response('next')
           started = true
           await sleep(200)
-          const response = new Response('late')
+          const response = new LightResponse('late')
           // Over the class getter: a cached body is dropped without its real Response being built
           Object.defineProperty(response, 'body', {
             get() {
@@ -891,18 +880,52 @@ describe('uws-server', () => {
   // ── Lifecycle ─────────────────────────────────────────────
 
   describe('lifecycle', () => {
-    it('should restore globalThis.Response after close', async () => {
-      const Original = globalThis.Response
+    it('serve() leaves globalThis.Response alone', async () => {
+      const before = Object.getOwnPropertyDescriptor(globalThis, 'Response')
       const port = nextPort++
       server = await serve({
         port,
         fetch: () => new Response('ok'),
       })
 
-      assert.notEqual(globalThis.Response, Original)
+      assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis, 'Response'), before)
       await server.close()
-      assert.equal(globalThis.Response, Original)
+      assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis, 'Response'), before)
       server = undefined as any // prevent afterEach double-close
+    })
+
+    it('calls setResponseClass once it listens, with LightResponse', async () => {
+      const port = nextPort++
+      const calls: unknown[] = []
+      const listening: Promise<string>[] = []
+      server = await serve({
+        port,
+        fetch: () => new Response('ok'),
+        setResponseClass: (ResponseClass) => {
+          calls.push(ResponseClass)
+          listening.push(request(`http://localhost:${port}/`).then((res) => res.body))
+        },
+      })
+
+      assert.deepEqual(calls, [LightResponse])
+      assert.equal(await listening[0], 'ok')
+    })
+
+    it('does not call setResponseClass after a failed listen', async () => {
+      const calls: unknown[] = []
+      // TEST-NET-1: an address no local interface has, so the bind fails
+      await assert.rejects(
+        serve({
+          port: nextPort++,
+          hostname: '192.0.2.1',
+          fetch: () => new Response('ok'),
+          setResponseClass: (ResponseClass) => {
+            calls.push(ResponseClass)
+          },
+        }),
+        /Failed to listen/,
+      )
+      assert.deepEqual(calls, [])
     })
   })
 

@@ -9,8 +9,10 @@ import type { HttpResponse, us_listen_socket } from 'uWebSockets.js'
  * - A body with Content-Length <= `bufferThreshold` is collected natively (`res.collectBody()`); a larger or chunked
  *   one is bridged from `res.onData()` to a ReadableStream that pauses the socket past `bodyHighWaterMark` and
  *   resumes it from `pull()`, so the client uploads at the handler's pace.
- * - LightResponse in place of `globalThis.Response` keeps a string, null or Uint8Array body as a tuple, so the
- *   response of a synchronous handler goes out in one cork with no Promise. `instanceof Response` holds for a real one.
+ * - LightResponse: the adapter's Response class. `serve()` hands it to core through `setResponseClass` once it
+ *   listens, and it is exported. A string, null or Uint8Array body stays a tuple, so the response of a synchronous
+ *   handler goes out in one cork with no Promise. A Response the app builds itself goes out through the uncached
+ *   path. `app.listen(port, serve)` is the only way core gets the class.
  * - After `res.onAborted()` any call on `res` is undefined behaviour: every cork / write / end checks `aborted`.
  * - Ending the response errors an unread request body, so a read started and never awaited rejects.
  *
@@ -19,8 +21,6 @@ import type { HttpResponse, us_listen_socket } from 'uWebSockets.js'
  * accessor whose write is checked against the bytes already received: a body that arrived whole before routing sits
  * in the stream's queue past the count. Past it the stream errors with an Error named 'PayloadTooLargeError' (this
  * package does not depend on core), which core answers with a 413.
- *
- * Two serve() instances share `globalThis.Response`: the second close() restores it under the first.
  */
 
 // ─── Symbols ─────────────────────────────────────────────────
@@ -145,7 +145,7 @@ const requestProto: Record<string | symbol, any> = {
         ;(init as any).duplex = 'half'
       }
       if (this._ac) init.signal = this._ac.signal
-      this._real = new Request(this.url, init)
+      this._real = new PlatformRequest(this.url, init)
     }
     return this._real
   },
@@ -320,12 +320,13 @@ function createRequestProxy(
 
 // ─── Cached Response (LightResponse) ─────────────────────────
 //
-// Replaces globalThis.Response. For string/null/Uint8Array bodies,
-// stores [status, body, headers] in CACHE symbol - no GlobalResponse
-// created. Adapter reads CACHE directly for cork + end.
+// The adapter's Response class, handed to core by `setResponseClass` and exported.
+// For string/null/Uint8Array bodies, stores [status, body, headers] in CACHE
+// symbol - no PlatformResponse created. Adapter reads CACHE directly for
+// cork + end.
 
-const GlobalResponse = globalThis.Response
-const ordinaryHasInstance = Function.prototype[Symbol.hasInstance]
+const PlatformRequest = globalThis.Request
+const PlatformResponse = globalThis.Response
 
 /** The status a real Response takes: 200 to 599, a fraction cut off. */
 function responseStatus(init: ResponseInit | undefined): number {
@@ -340,9 +341,12 @@ function responseStatus(init: ResponseInit | undefined): number {
 class LightResponse {
   #body: BodyInit | null
   #init: ResponseInit | undefined
-  #real?: InstanceType<typeof GlobalResponse>;
+  #real?: Response;
 
-  [CACHE]?: [number, any, any]
+  [CACHE]?: [number, string | Uint8Array | null, Headers | null]
+
+  declare static redirect: typeof Response.redirect
+  declare static error: typeof Response.error
 
   constructor(body?: BodyInit | null, init?: ResponseInit) {
     const status = responseStatus(init)
@@ -350,111 +354,118 @@ class LightResponse {
       throw new TypeError('Response with null body status cannot have body')
     }
     this.#body = body ?? null
-    this.#init = init
-    if (body === null || typeof body === 'string' || body instanceof Uint8Array) {
+    const cached = this.#body
+    if (cached === null || typeof cached === 'string' || cached instanceof Uint8Array) {
       const h = init?.headers
-      this[CACHE] = [status, body, h == null ? null : h instanceof Headers ? h : new Headers(h as HeadersInit)]
+      const headers = h == null ? null : h instanceof Headers ? h : new Headers(h)
+      // An iterator is spent once read, so #init takes the Headers too
+      if (headers !== null && headers !== h) init = { ...init, headers }
+      this[CACHE] = [status, cached, headers]
     }
+    this.#init = init
   }
 
-  /** Create real GlobalResponse - only for streaming/advanced operations */
-  #getReal(): InstanceType<typeof GlobalResponse> {
-    return (this.#real ??= new GlobalResponse(this.#body, this.#init))
+  /** Create real PlatformResponse - only for streaming/advanced operations */
+  #getReal(): Response {
+    return (this.#real ??= new PlatformResponse(this.#body, this.#init))
   }
 
-  get status() {
+  get status(): number {
     return this[CACHE]?.[0] ?? this.#getReal().status
   }
 
-  get statusText() {
+  get statusText(): string {
     return this.#init?.statusText ?? ''
   }
 
-  get ok() {
+  get ok(): boolean {
     return this.status >= 200 && this.status < 300
   }
 
-  get headers() {
+  get headers(): Response['headers'] {
     if (this[CACHE]) {
       return (this[CACHE]![2] ??= new Headers())
     }
     return this.#getReal().headers
   }
 
-  get body() {
+  get body(): Response['body'] {
     return this.#body === null ? null : this.#getReal().body
   }
 
-  get bodyUsed() {
+  get bodyUsed(): boolean {
     return this.#real?.bodyUsed ?? false
   }
 
-  get type() {
-    return 'default' as const
+  get type(): Response['type'] {
+    return 'default'
   }
 
-  get url() {
+  get url(): string {
     return ''
   }
 
-  get redirected() {
+  get redirected(): boolean {
     return false
   }
 
-  clone() {
-    return this.#getReal().clone()
-  }
-
-  json() {
-    return this.#getReal().json()
-  }
-
-  text() {
-    return this.#getReal().text()
-  }
-
-  arrayBuffer() {
-    return this.#getReal().arrayBuffer()
-  }
-
-  blob() {
-    return this.#getReal().blob()
-  }
-
-  formData() {
-    return this.#getReal().formData()
-  }
-
-  bytes() {
-    return this.#getReal().bytes()
-  }
-
-  static json(data: unknown, init?: ResponseInit): LightResponse {
+  static json(data: unknown, init?: ResponseInit | number): LightResponse {
+    const options = typeof init === 'number' ? { status: init } : init
     const body = JSON.stringify(data)
     if (body === undefined) throw new TypeError('Value is not JSON serializable')
-    const headers = init?.headers ? new Headers(init.headers) : new Headers()
+    const headers = options?.headers ? new Headers(options.headers) : new Headers()
     if (!headers.has('content-type')) headers.set('content-type', 'application/json')
-    return new LightResponse(body, { ...init, headers })
+    return new LightResponse(body, { ...options, headers })
   }
 
-  static redirect(url: string, status = 302): LightResponse {
-    return new LightResponse(null, { status, headers: { Location: url } })
-  }
-
-  static error(): InstanceType<typeof GlobalResponse> {
-    return new GlobalResponse(null, { status: 0 })
-  }
-
-  // A real response (fetch(), clone()) has no LightResponse in its chain, a light one has GlobalResponse in its own:
-  // one check against the real class covers both. A subclass keeps the ordinary check, so it claims no real response.
-  static [Symbol.hasInstance](value: unknown): boolean {
-    return this === LightResponse ? value instanceof GlobalResponse : ordinaryHasInstance.call(this, value)
+  // Every other member of the platform's Response is a delegate to the real one, on the runtime that has it. The
+  // names come from the whole chain up to Object.prototype, the first one wins: a foreign light Response global when
+  // this module loads (@hono/node-server's) may lack some of them on its own prototype. Wrappers, not the platform's
+  // functions: those check that `this` is a real Response.
+  static {
+    const seen = new Set<string>()
+    for (
+      let proto: object | null = PlatformResponse.prototype;
+      proto && proto !== Object.prototype;
+      proto = Object.getPrototypeOf(proto)
+    ) {
+      for (const key of Object.getOwnPropertyNames(proto)) {
+        if (seen.has(key) || Object.hasOwn(this.prototype, key)) continue
+        seen.add(key)
+        const descriptor = Object.getOwnPropertyDescriptor(proto, key)!
+        Object.defineProperty(
+          this.prototype,
+          key,
+          descriptor.get
+            ? {
+                get(this: LightResponse) {
+                  return (this.#getReal() as any)[key]
+                },
+                configurable: true,
+                enumerable: descriptor.enumerable,
+              }
+            : {
+                value(this: LightResponse, ...args: unknown[]) {
+                  return (this.#getReal() as any)[key](...args)
+                },
+                configurable: true,
+                writable: true,
+                enumerable: descriptor.enumerable,
+              },
+        )
+      }
+    }
   }
 }
 
-// Prototype chain: instanceof GlobalResponse checks pass for LightResponse
-Object.setPrototypeOf(LightResponse, GlobalResponse)
-Object.setPrototypeOf(LightResponse.prototype, GlobalResponse.prototype)
+interface LightResponse extends Response {}
+
+// Prototype chain: instanceof PlatformResponse checks pass for LightResponse, and its statics redirect() and error()
+// are the platform's
+Object.setPrototypeOf(LightResponse, PlatformResponse)
+Object.setPrototypeOf(LightResponse.prototype, PlatformResponse.prototype)
+
+export { LightResponse }
 
 // ─── Serve ───────────────────────────────────────────────────
 
@@ -482,6 +493,9 @@ export interface ServeOptions {
   maxBodySize?: number | false
   /** Logger for unhandled handler errors. Defaults to `console`. Miia passes its internal logger automatically when used via `app.listen(port, hostname, serve)`. */
   logger?: LoggerLike
+  /** Called once the server listens, with the Response class this adapter sends fastest.
+   *  `app.listen(port, serve)` passes it; there is no need to set it by hand. */
+  setResponseClass?: (ResponseClass: new (body?: BodyInit | null, init?: ResponseInit) => Response) => void
 }
 
 export const serve = async ({
@@ -492,9 +506,8 @@ export const serve = async ({
   bodyHighWaterMark = DEFAULT_BODY_HIGH_WATER_MARK,
   maxBodySize = DEFAULT_MAX_BODY_SIZE,
   logger = console,
+  setResponseClass,
 }: ServeOptions): Promise<{ close(): Promise<void> }> => {
-  // Must run before the globalThis.Response swap below - throwing after it would leave
-  // LightResponse installed with no close() to restore it.
   if (!Number.isInteger(bodyHighWaterMark) || bodyHighWaterMark < 1) {
     throw new TypeError(`[uws-server] bodyHighWaterMark must be an integer >= 1, got ${bodyHighWaterMark}`)
   }
@@ -505,8 +518,6 @@ export const serve = async ({
   let inFlight = 0
   let drained: Promise<void> | null = null
   let resolveDrained = () => {}
-
-  Object.defineProperty(globalThis, 'Response', { value: LightResponse, configurable: true })
 
   const uWS = await import('uWebSockets.js')
   const app = (uWS.default ?? uWS).App()
@@ -1001,6 +1012,7 @@ export const serve = async ({
     app.listen(hostname, port, (token: us_listen_socket | false) => {
       if (token) {
         listenSocket = token
+        setResponseClass?.(LightResponse)
         resolve()
       } else {
         reject(new Error(`[uws-server] Failed to listen on port ${port}`))
@@ -1023,8 +1035,6 @@ export const serve = async ({
         }))
       }
       app.close()
-      // After the drain: a response built while it runs still gets LightResponse
-      Object.defineProperty(globalThis, 'Response', { value: GlobalResponse, configurable: true })
     },
   }
 }

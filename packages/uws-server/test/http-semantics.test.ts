@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { LoggerService } from '@miiajs/core'
 import { Miia } from '@miiajs/core'
-import { serve } from '../dist/index.js'
+import { LightResponse, serve } from '../dist/index.js'
 
 type Handle = Awaited<ReturnType<typeof serve>>
 
@@ -204,7 +204,7 @@ function streamOf(...parts: string[]): ReadableStream<Uint8Array> {
 describe('response framing', () => {
   it('sends one Content-Length for a fixed body that declares its own', { timeout: 5000 }, async () => {
     const { port } = await start({
-      fetch: () => new Response('abc', { headers: { 'content-length': '3', 'x-kept': 'yes' } }),
+      fetch: () => new LightResponse('abc', { headers: { 'content-length': '3', 'x-kept': 'yes' } }),
     })
 
     const res = await fetchRaw(port, 'GET', '/fixed')
@@ -216,7 +216,7 @@ describe('response framing', () => {
 
   it('drops a forwarded transfer-encoding header', { timeout: 5000 }, async () => {
     const { port } = await start({
-      fetch: () => new Response('abc', { headers: { 'transfer-encoding': 'chunked' } }),
+      fetch: () => new LightResponse('abc', { headers: { 'transfer-encoding': 'chunked' } }),
     })
 
     const res = await fetchRaw(port, 'GET', '/te')
@@ -227,7 +227,7 @@ describe('response framing', () => {
 
   it('sends one Content-Length: 0 for an empty body that declares it', { timeout: 5000 }, async () => {
     const { port } = await start({
-      fetch: (req) => new Response(req.url.endsWith('/null') ? null : '', { headers: { 'content-length': '0' } }),
+      fetch: (req) => new LightResponse(req.url.endsWith('/null') ? null : '', { headers: { 'content-length': '0' } }),
     })
 
     for (const path of ['/empty', '/null']) {
@@ -242,8 +242,8 @@ describe('response framing', () => {
     const { port } = await start({
       fetch: (req) =>
         req.method === 'HEAD'
-          ? new Response(null, { headers: { 'content-length': '5', 'content-type': 'text/plain' } })
-          : new Response('after'),
+          ? new LightResponse(null, { headers: { 'content-length': '5', 'content-type': 'text/plain' } })
+          : new LightResponse('after'),
     })
 
     const conn = await connect(port)
@@ -292,8 +292,8 @@ describe('response framing', () => {
     const { port } = await start({
       fetch: (req) =>
         new URL(req.url).pathname === '/next'
-          ? new Response('next')
-          : new Response(null, { headers: { 'content-length': '5' } }),
+          ? new LightResponse('next')
+          : new LightResponse(null, { headers: { 'content-length': '5' } }),
     })
 
     const conn = await connect(port)
@@ -316,8 +316,8 @@ describe('response framing', () => {
     const { port } = await start({
       fetch: (req) =>
         new URL(req.url).pathname === '/cached'
-          ? new Response(null, { status: 304, headers: { 'content-length': '5', etag: '"v1"' } })
-          : new Response('after'),
+          ? new LightResponse(null, { status: 304, headers: { 'content-length': '5', etag: '"v1"' } })
+          : new LightResponse('after'),
     })
 
     const conn = await connect(port)
@@ -396,9 +396,9 @@ describe('response framing', () => {
     const { port } = await start({
       fetch: (req) => {
         const path = new URL(req.url).pathname
-        if (path === '/declared') return new Response(null, { status: 204, headers: { 'content-length': '0' } })
-        if (path === '/none') return new Response(null, { status: 204 })
-        return new Response('after')
+        if (path === '/declared') return new LightResponse(null, { status: 204, headers: { 'content-length': '0' } })
+        if (path === '/none') return new LightResponse(null, { status: 204 })
+        return new LightResponse('after')
       },
     })
 
@@ -606,7 +606,7 @@ describe('response framing', () => {
 
   it("keeps one Content-Length on core's HEAD answer for a GET route", { timeout: 5000 }, async () => {
     const { port } = await startApp((app) => {
-      app.addRoute('GET', '/file', () => new Response('hello', { headers: { 'content-length': '5' } }))
+      app.addRoute('GET', '/file', () => new LightResponse('hello', { headers: { 'content-length': '5' } }))
     })
 
     const conn = await connect(port)
@@ -719,6 +719,47 @@ describe('response framing', () => {
       assert.ok(progress.cancelled, 'the source was left open')
       assert.ok(progress.pulled < TOTAL)
     })
+  })
+})
+
+describe('init.headers in another form: turned into Headers by the constructor', () => {
+  const forms: [name: string, make: (headers: Record<string, string>) => HeadersInit][] = [
+    ['an array of pairs', (headers) => Object.entries(headers)],
+    ['a Map', (headers) => new Map(Object.entries(headers)) as unknown as HeadersInit],
+    ['an iterator', (headers) => new Map(Object.entries(headers)).entries() as unknown as HeadersInit],
+  ]
+
+  for (const [name, form] of forms) {
+    it(`${name}: its headers go out, the body under its own length`, { timeout: 5000 }, async () => {
+      const { port } = await start({
+        fetch: () => new LightResponse('0123456789', { headers: form({ 'content-length': '4', 'x-a': 'a' }) }),
+      })
+      const res = await fetchRaw(port, 'GET', '/')
+      assert.ok(res)
+      assertLength(res, 10)
+      assert.deepEqual(values(res, 'x-a'), ['a'])
+      assert.equal(res.body.toString(), '0123456789')
+    })
+  }
+
+  it('the headers of the request: they go out', { timeout: 5000 }, async () => {
+    const { port } = await start({ fetch: (req) => new LightResponse('0123456789', { headers: req.headers }) })
+    const res = await fetchRaw(port, 'GET', '/')
+    assert.ok(res)
+    assert.deepEqual(values(res, 'host'), ['localhost'])
+    assertLength(res, 10)
+  })
+
+  it('an iterator, read once: the real Response gets the headers too', () => {
+    const light = new LightResponse('x', { headers: new Map([['x-a', 'a']]).entries() as unknown as HeadersInit })
+    assert.equal(light.headers.get('x-a'), 'a')
+    assert.equal(light.clone().headers.get('x-a'), 'a')
+  })
+
+  it('a value Headers refuses, in an array of pairs: a TypeError from the constructor', () => {
+    for (const value of ['a\r\nb', 'a\nb', 'a\0b']) {
+      assert.throws(() => new LightResponse('x', { headers: [['x-a', value]] }), TypeError, JSON.stringify(value))
+    }
   })
 })
 
