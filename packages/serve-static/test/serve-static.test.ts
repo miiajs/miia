@@ -1,10 +1,12 @@
-import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, it, spyOn } from 'bun:test'
+import * as fs from 'node:fs'
 import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Miia, NotFoundException } from '@miiajs/core'
-import { type ServeStaticOptions, serveStatic } from '../src/index.js'
+import type { RequestContext } from '@miiajs/core'
+import { Controller, Get, Miia, Module, NotFoundException, Status, cors } from '@miiajs/core'
+import { type ServeStaticOptions, createStaticHandler, serveStatic } from '../src/index.js'
 
 let base: string
 let tmpRoot: string
@@ -726,5 +728,103 @@ describe('serve-static - SPA fallback', () => {
     )
     expect(res.status).toBe(200)
     expect(await res.text()).toBe('')
+  })
+})
+
+describe('serve-static - the response is written through ctx.res', () => {
+  it('keeps the headers of global middleware on a file, a 304 and a redirect', async () => {
+    const app = new Miia({ logger: false })
+    app.use(cors())
+    serveStatic(app, '/static', tmpRoot)
+    await app.init()
+    const get = (path: string, headers: Record<string, string> = {}) =>
+      app.fetch(new Request(`http://localhost${path}`, { headers: { Origin: 'http://o.test', ...headers } }))
+    try {
+      const file = await get('/static/hello.txt')
+      expect(file.status).toBe(200)
+      expect(file.headers.get('access-control-allow-origin')).toBe('*')
+      expect(await file.text()).toBe('hello world')
+
+      const notModified = await get('/static/hello.txt', { 'If-None-Match': file.headers.get('etag')! })
+      expect(notModified.status).toBe(304)
+      expect(notModified.headers.get('access-control-allow-origin')).toBe('*')
+      expect(notModified.headers.get('etag')).toBe(file.headers.get('etag'))
+
+      const redirect = await get('/static')
+      expect(redirect.status).toBe(301)
+      expect(redirect.headers.get('location')).toBe('http://localhost/static/')
+      expect(redirect.headers.get('access-control-allow-origin')).toBe('*')
+    } finally {
+      await app.destroy()
+    }
+  })
+
+  it('opens the file only for a body that goes out', async () => {
+    const opens = spyOn(fs, 'createReadStream')
+    try {
+      const head = await defaultApp.fetch(new Request('http://localhost/static/hello.txt', { method: 'HEAD' }))
+      expect(head.headers.get('content-length')).toBe('11')
+      const etag = head.headers.get('etag')!
+      const notModified = await defaultApp.fetch(
+        new Request('http://localhost/static/hello.txt', { headers: { 'If-None-Match': etag } }),
+      )
+      expect(notModified.status).toBe(304)
+      const unsatisfiable = await defaultApp.fetch(
+        new Request('http://localhost/static/big.bin', { headers: { Range: 'bytes=2000-3000' } }),
+      )
+      expect(unsatisfiable.status).toBe(416)
+      const empty = await defaultApp.fetch(new Request('http://localhost/static/empty.bin'))
+      expect(empty.status).toBe(200)
+      expect(empty.headers.get('content-length')).toBe('0')
+      expect(opens).not.toHaveBeenCalled()
+
+      const file = await defaultApp.fetch(new Request('http://localhost/static/hello.txt'))
+      expect(await file.text()).toBe('hello world')
+      expect(opens).toHaveBeenCalledTimes(1)
+    } finally {
+      opens.mockRestore()
+    }
+  })
+
+  it('sets its own status over one set before the handler', async () => {
+    const files = createStaticHandler(tmpRoot)
+
+    @Controller('/files')
+    class FilesController {
+      @Get('/*')
+      @Status(201)
+      serve(ctx: RequestContext) {
+        return files(ctx)
+      }
+    }
+
+    @Module({ controllers: [FilesController] })
+    class FilesModule {}
+
+    const app = new Miia({ logger: false }).register(FilesModule)
+    app.use(async (ctx, next) => {
+      ctx.res.status(418)
+      await next()
+    })
+    serveStatic(app, '/static', tmpRoot)
+    await app.init()
+    try {
+      for (const prefix of ['/files', '/static']) {
+        const file = await app.fetch(new Request(`http://localhost${prefix}/hello.txt`))
+        expect(file.status).toBe(200)
+        expect(await file.text()).toBe('hello world')
+
+        const part = await app.fetch(
+          new Request(`http://localhost${prefix}/big.bin`, { headers: { Range: 'bytes=0-9' } }),
+        )
+        expect(part.status).toBe(206)
+        expect(await part.text()).toBe('0123456789')
+
+        const head = await app.fetch(new Request(`http://localhost${prefix}/hello.txt`, { method: 'HEAD' }))
+        expect(head.status).toBe(200)
+      }
+    } finally {
+      await app.destroy()
+    }
   })
 })

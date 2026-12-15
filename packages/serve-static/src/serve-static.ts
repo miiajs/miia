@@ -63,14 +63,17 @@ function notFound(ctx: RequestContext): NotFoundException {
 }
 
 /** Redirect to trailing slash so relative paths in HTML resolve correctly. */
-function slashRedirect(ctx: RequestContext): Response | null {
+function slashRedirect(ctx: RequestContext): boolean {
   const { url, relative } = parseUrl(ctx.req.url)
-  if (url.pathname.endsWith('/')) return null
+  if (url.pathname.endsWith('/')) return false
   url.pathname += '/'
-  if (!relative) return Response.redirect(url.toString(), 301)
+  if (!relative) {
+    ctx.res.redirect(url.toString(), 301)
+    return true
+  }
   // A path-only Location, with one leading slash: `//x/` would name another host
-  const location = `/${url.pathname.replace(/^\/+/, '')}${url.search}`
-  return new Response(null, { status: 301, headers: { Location: location } })
+  ctx.res.redirect(`/${url.pathname.replace(/^\/+/, '')}${url.search}`, 301)
+  return true
 }
 
 function shouldFallback(method: string, accept: string | null, relativePath: string): boolean {
@@ -86,7 +89,7 @@ function shouldFallback(method: string, accept: string | null, relativePath: str
 export function createStaticHandler(
   root: string,
   options: ServeStaticOptions = {},
-): (ctx: RequestContext) => Promise<Response> {
+): (ctx: RequestContext) => Promise<void> {
   const {
     index = 'index.html',
     maxAge = 0,
@@ -133,13 +136,16 @@ export function createStaticHandler(
     return resolved?.stats.isFile() ? resolved : null
   }
 
-  async function serveFile(ctx: RequestContext, relativePath: string): Promise<Response | null> {
+  async function serveFile(ctx: RequestContext, relativePath: string): Promise<boolean> {
     const resolved = await resolveFile(relativePath)
-    return resolved ? sendFile(ctx, resolved) : null
+    if (resolved === null) return false
+    sendFile(ctx, resolved)
+    return true
   }
 
-  function sendFile(ctx: RequestContext, { realPath, stats }: { realPath: string; stats: Stats }): Response {
-    const method = ctx.req.method
+  // Every branch sets the status: one set before the handler (`@Status`, a middleware) must not stay on the file
+  function sendFile(ctx: RequestContext, { realPath, stats }: { realPath: string; stats: Stats }): void {
+    const res = ctx.res
 
     const etag = generateETag(stats)
     const lastModified = new Date(stats.mtimeMs).toUTCString()
@@ -159,9 +165,9 @@ export function createStaticHandler(
     }
 
     if (notModified) {
-      const headers304: Record<string, string> = { ETag: etag, 'Last-Modified': lastModified }
-      if (maxAge > 0) headers304['Cache-Control'] = `public, max-age=${maxAge}`
-      return new Response(null, { status: 304, headers: headers304 })
+      res.status(304).header('ETag', etag).header('Last-Modified', lastModified)
+      if (maxAge > 0) res.header('Cache-Control', `public, max-age=${maxAge}`)
+      return
     }
 
     let rangeHeader = ctx.req.headers.get('range')
@@ -174,19 +180,15 @@ export function createStaticHandler(
 
     const range = parseRange(rangeHeader, stats.size)
 
-    const headers: Record<string, string> = {
-      'Content-Type': withCharset(getMimeType(realPath)),
-      'Accept-Ranges': 'bytes',
-    }
-    if (maxAge > 0) headers['Cache-Control'] = `public, max-age=${maxAge}`
-    if (etagEnabled) {
-      headers.ETag = etag
-      headers['Last-Modified'] = lastModified
-    }
+    // A custom getMimeType() can throw, and the error response keeps the headers already on ctx.res
+    const contentType = withCharset(getMimeType(realPath))
+    res.header('Content-Type', contentType).header('Accept-Ranges', 'bytes')
+    if (maxAge > 0) res.header('Cache-Control', `public, max-age=${maxAge}`)
+    if (etagEnabled) res.header('ETag', etag).header('Last-Modified', lastModified)
 
     if (range === 'unsatisfiable') {
-      headers['Content-Range'] = `bytes */${stats.size}`
-      return new Response(null, { status: 416, headers })
+      res.status(416).header('Content-Range', `bytes */${stats.size}`)
+      return
     }
 
     let status = 200
@@ -196,26 +198,20 @@ export function createStaticHandler(
       status = 206
       start = range.start
       end = range.end
-      headers['Content-Range'] = `bytes ${start}-${end}/${stats.size}`
+      res.header('Content-Range', `bytes ${start}-${end}/${stats.size}`)
     }
 
     const length = stats.size === 0 ? 0 : end - start + 1
-    headers['Content-Length'] = String(length)
+    res.status(status).header('Content-Length', String(length))
 
-    if (method === 'HEAD') {
-      return new Response(null, { status, headers })
-    }
-
-    if (stats.size === 0 && !range) {
-      return new Response(null, { status, headers })
-    }
+    // Nothing to read: the file is opened only for a body that goes out
+    if (ctx.req.method === 'HEAD' || stats.size === 0) return
 
     const streamOpts = range ? { start, end } : undefined
-    const stream = Readable.toWeb(createReadStream(realPath, streamOpts)) as unknown as ReadableStream
-    return new Response(stream, { status, headers })
+    res.stream(Readable.toWeb(createReadStream(realPath, streamOpts)) as unknown as ReadableStream)
   }
 
-  return async (ctx: RequestContext): Promise<Response> => {
+  return async (ctx: RequestContext): Promise<void> => {
     let relativePath = decodePath(ctx.params['*'] ?? '')
 
     if (!relativePath) {
@@ -223,8 +219,7 @@ export function createStaticHandler(
         throw notFound(ctx)
       }
 
-      const redirect = slashRedirect(ctx)
-      if (redirect) return redirect
+      if (slashRedirect(ctx)) return
 
       relativePath = index
     }
@@ -236,20 +231,23 @@ export function createStaticHandler(
     }
 
     const resolved = await resolvePath(relativePath)
-    if (resolved?.stats.isFile()) return sendFile(ctx, resolved)
+    if (resolved?.stats.isFile()) {
+      sendFile(ctx, resolved)
+      return
+    }
 
     // A subdirectory with an index file: the same trailing-slash redirect as the mount root
     if (index && resolved?.stats.isDirectory()) {
       const indexFile = await resolveFile(`${relativePath}/${index}`)
-      if (indexFile) return slashRedirect(ctx) ?? sendFile(ctx, indexFile)
+      if (indexFile) {
+        if (!slashRedirect(ctx)) sendFile(ctx, indexFile)
+        return
+      }
     }
 
     if (fallback !== false) {
       const accept = ctx.req.headers.get('accept')
-      if (shouldFallback(ctx.req.method, accept, relativePath)) {
-        const fallbackResponse = await serveFile(ctx, fallback)
-        if (fallbackResponse) return fallbackResponse
-      }
+      if (shouldFallback(ctx.req.method, accept, relativePath) && (await serveFile(ctx, fallback))) return
     }
 
     throw notFound(ctx)
