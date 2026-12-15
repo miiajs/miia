@@ -76,8 +76,30 @@ describe('SwaggerModule', () => {
 
     const initRes = await app.request('GET', '/docs/swagger-initializer.js')
     expect(initRes.status).toBe(200)
+    expect(initRes.headers.get('content-type')).toBe('application/javascript')
     const initJs = await initRes.text()
     expect(initJs).toContain('/docs/json')
+
+    await app.close()
+  })
+
+  it('keeps the headers a global middleware sets on its own endpoints', async () => {
+    const app = await TestApp.create(AppModule)
+      .use(async (ctx, next) => {
+        ctx.res.header('X-Request-Id', 'r1')
+        await next()
+      })
+      .compile()
+
+    const specRes = await app.request('GET', '/docs/json')
+    expect(specRes.status).toBe(200)
+    expect(specRes.headers.get('x-request-id')).toBe('r1')
+    expect(specRes.headers.get('content-type')).toBe('application/json')
+    expect((await specRes.json()).info.title).toBe('Test API')
+
+    const initRes = await app.request('GET', '/docs/swagger-initializer.js')
+    expect(initRes.headers.get('x-request-id')).toBe('r1')
+    expect(initRes.headers.get('content-type')).toBe('application/javascript')
 
     await app.close()
   })

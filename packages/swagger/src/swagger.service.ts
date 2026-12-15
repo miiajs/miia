@@ -37,7 +37,9 @@ export class SwaggerService {
     this.router.add(
       'GET',
       specPath,
-      () => new Response(specJson, { headers: { 'Content-Type': 'application/json' } }),
+      (ctx) => {
+        ctx.res.text(specJson).header('Content-Type', 'application/json')
+      },
       { skipGlobalGuards: true, skipGlobalPrefix: true },
     )
 
@@ -46,7 +48,9 @@ export class SwaggerService {
       this.router.add(
         'GET',
         `${uiPath}/swagger-initializer.js`,
-        () => new Response(initializer, { headers: { 'Content-Type': 'application/javascript' } }),
+        (ctx) => {
+          ctx.res.text(initializer).header('Content-Type', 'application/javascript')
+        },
         { skipGlobalGuards: true, skipGlobalPrefix: true },
       )
       this.router.add('GET', `${uiPath}/*`, createStaticHandler(swaggerUiDistPath, { maxAge: 3600 }), {
