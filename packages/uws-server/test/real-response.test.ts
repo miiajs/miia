@@ -463,6 +463,52 @@ describe('LightResponse.json() and a null body as the platform has them', () => 
   })
 })
 
+describe('a binary body set with ctx.res.body()', () => {
+  const BYTES = new Uint8Array([0, 1, 127, 128, 200, 255])
+  const png = () => new Blob([BYTES], { type: 'image/png' })
+  const bytesOf = (body: string) => [...Buffer.from(body, 'latin1')]
+
+  it('a Uint8Array: the same bytes under its own Content-Length', async () => {
+    const { port } = await startApp((app) => app.addRoute('GET', '/bytes', (ctx) => ctx.res.body(BYTES)))
+    const res = await request(port, 'GET', '/bytes')
+    assert.deepEqual(
+      { status: res.status, length: res.headers['content-length'], type: res.headers['content-type'] },
+      { status: 200, length: String(BYTES.length), type: undefined },
+    )
+    assert.deepEqual(bytesOf(res.body), [...BYTES])
+  })
+
+  it('a Blob: the same bytes under the declared Content-Length, chunked without one', async () => {
+    const { port } = await startApp((app) => {
+      app.addRoute('GET', '/sized', (ctx) => ctx.res.header('Content-Length', String(BYTES.length)).body(png()))
+      app.addRoute('GET', '/unsized', (ctx) => ctx.res.body(png()))
+    })
+    const sized = await request(port, 'GET', '/sized')
+    assert.deepEqual(
+      { length: sized.headers['content-length'], coding: sized.headers['transfer-encoding'] },
+      { length: String(BYTES.length), coding: undefined },
+    )
+    assert.equal(sized.headers['content-type'], 'image/png')
+    assert.deepEqual(bytesOf(sized.body), [...BYTES])
+
+    const unsized = await request(port, 'GET', '/unsized')
+    assert.deepEqual(
+      { length: unsized.headers['content-length'], coding: unsized.headers['transfer-encoding'] },
+      { length: undefined, coding: 'chunked' },
+    )
+    assert.deepEqual(bytesOf(unsized.body), [...BYTES])
+  })
+
+  it('HEAD of a Blob: its type as the Content-Type, no body', async () => {
+    const { port } = await startApp((app) => app.addRoute('GET', '/blob', (ctx) => ctx.res.body(png())))
+    const res = await request(port, 'HEAD', '/blob')
+    assert.deepEqual(
+      { status: res.status, type: res.headers['content-type'], body: res.body },
+      { status: 200, type: 'image/png', body: '' },
+    )
+  })
+})
+
 describe('a status uws-server cannot write', () => {
   it("Response.error() of the platform class: the adapter's 500, logged, and the connection carries on", async () => {
     const { port, errors } = await startApp((app) => {

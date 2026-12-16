@@ -161,6 +161,21 @@ export class ResponseBuilder {
     return this
   }
 
+  /**
+   * A binary body as it is. A Blob's type becomes the Content-Type unless one is set. A stream it replaces is
+   * cancelled.
+   */
+  body(data: Uint8Array<ArrayBuffer> | Blob): this {
+    if (data instanceof Blob && data.type !== '' && !this._headers?.has('content-type')) {
+      this.ensureHeaders().set('Content-Type', headerValue('Content-Type', data.type))
+    }
+    this._modified = true
+    if (this._phase === 1) this._phase = 2
+    if (this._body !== null) cancelBody(this._body)
+    this._body = data
+    return this
+  }
+
   build(): Response {
     return new this._responseClass(this._body, {
       status: this._status,
@@ -170,6 +185,11 @@ export class ResponseBuilder {
 
   getStatus(): number {
     return this._status
+  }
+
+  /** A header set so far, or null. Reads only: creates no Headers and does not mark the response. */
+  getHeader(name: string): string | null {
+    return this._headers?.get(name) ?? null
   }
 }
 

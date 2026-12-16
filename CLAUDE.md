@@ -222,12 +222,12 @@ Fluent API available on `ctx.res`:
 ctx.res.status(201).header('X-Custom', 'value').json({ created: true })
 ```
 
-Methods: `status()`, `header()`, `json()`, `text()`, `html()`, `redirect()`, `stream()`, `cookie()`, `deleteCookie()`, `build()`, `getStatus()`.
+Methods: `status()`, `header()`, `json()`, `text()`, `html()`, `redirect()`, `stream()`, `body()`, `cookie()`, `deleteCookie()`, `build()`, `getStatus()`, `getHeader()`.
 
 Handlers can also return plain objects (auto-serialized to JSON), `Response` instances, or `null`/`undefined` (empty body, status from `ctx.res`: 200 unless `@Status()` or `ctx.res.status()` changed it; use `@Status(204)` for No Content).
 
 `respond()` in `app.ts` is the one place a result becomes the response:
-- **A body set through `ctx.res.*` wins** (`json()`, `text()`, `html()`, `stream()`): the returned value is ignored, and `redirect()` is the whole response. With no body set, a value goes out as inline JSON while `ctx.res` is untouched (the fast path), otherwise through `ctx.res.json()` under the `Content-Type` the handler set.
+- **A body set through `ctx.res.*` wins** (`json()`, `text()`, `html()`, `stream()`, `body()`): the returned value is ignored, and `redirect()` is the whole response. With no body set, a value goes out as inline JSON while `ctx.res` is untouched (the fast path), otherwise through `ctx.res.json()` under the `Content-Type` the handler set.
 - **A returned `Response`** goes out as it is, `ctx.res` ignored.
 - **A body or a redirect written after the handler returned replaces whatever it returned**, a returned `Response` included; `status()` / `header()` / `cookie()` alone do not.
 - **Serialized inside the onion when there is one:** a value that does not serialize (a bigint, a cycle, a function) rejects `next()` as a handler that threw would, so a middleware can catch it.

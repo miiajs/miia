@@ -173,6 +173,79 @@ describe('ResponseBuilder', () => {
   })
 })
 
+describe('ResponseBuilder.getHeader()', () => {
+  it('returns null before any header is set', () => {
+    expect(new ResponseBuilder().getHeader('content-type')).toBeNull()
+    expect(new ResponseBuilder().header('X-A', '1').getHeader('x-b')).toBeNull()
+  })
+
+  it('reads a header in any case', () => {
+    const builder = new ResponseBuilder().header('Cache-Control', 'no-store')
+    expect(builder.getHeader('cache-control')).toBe('no-store')
+    expect(builder.getHeader('CACHE-CONTROL')).toBe('no-store')
+  })
+
+  it('reads what header() and cookie() set, cookies joined into one line', () => {
+    const builder = new ResponseBuilder().header('Vary', 'Origin').cookie('a', '1').cookie('b', '2')
+    expect(builder.getHeader('vary')).toBe('Origin')
+    expect(builder.getHeader('set-cookie')).toBe('a=1; Path=/, b=2; Path=/')
+  })
+
+  it('creates no headers and does not mark the response modified', () => {
+    const builder = new ResponseBuilder()
+    expect(builder.getHeader('vary')).toBeNull()
+    expect(headersOf(builder)).toBeNull()
+    expect(builder._modified).toBe(false)
+  })
+})
+
+describe('ResponseBuilder.body()', () => {
+  const bytes = new Uint8Array([0, 1, 127, 128, 255])
+
+  it('sends a Uint8Array as it is, with no Content-Type', async () => {
+    const builder = new ResponseBuilder().body(bytes)
+    expect(builder._modified).toBe(true)
+    expect(builder.getHeader('content-type')).toBeNull()
+    const res = builder.build()
+    expect(res.headers.get('content-type')).toBeNull()
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(bytes)
+  })
+
+  it('sends a Blob as it is, its type as the Content-Type', async () => {
+    const builder = new ResponseBuilder().body(new Blob([bytes], { type: 'image/png' }))
+    expect(builder.getHeader('content-type')).toBe('image/png')
+    const res = builder.build()
+    expect(res.headers.get('content-type')).toBe('image/png')
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(bytes)
+  })
+
+  it('keeps a Content-Type set before a Blob', () => {
+    const builder = new ResponseBuilder()
+      .header('Content-Type', 'application/octet-stream')
+      .body(new Blob([bytes], { type: 'image/png' }))
+    expect(builder.getHeader('content-type')).toBe('application/octet-stream')
+    expect(builder.build().headers.get('content-type')).toBe('application/octet-stream')
+  })
+
+  it('sets no Content-Type for a Blob without a type', async () => {
+    const builder = new ResponseBuilder().body(new Blob([bytes]))
+    expect(headersOf(builder)).toBeNull()
+    const res = builder.build()
+    expect(res.headers.get('content-type')).toBeNull()
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(bytes)
+  })
+
+  it('is replaced by stream() and json() written after it', async () => {
+    const streamed = new ResponseBuilder().body(bytes).stream(trackedBody('streamed').stream)
+    expect(await streamed.build().text()).toBe('streamed')
+
+    const json = new ResponseBuilder().body(new Blob([bytes], { type: 'image/png' })).json({ a: 1 })
+    const res = json.build()
+    expect(res.headers.get('content-type')).toBe('application/json')
+    expect(await res.json()).toEqual({ a: 1 })
+  })
+})
+
 describe('ResponseBuilder over a stream', () => {
   it('json(), text() and html() cancel the stream they replace', async () => {
     const replacements: [(builder: ResponseBuilder) => ResponseBuilder, string][] = [
@@ -209,6 +282,13 @@ describe('ResponseBuilder over a stream', () => {
     const twice = new ResponseBuilder().stream(same.stream).stream(same.stream)
     expect(same.cancelled()).toBe(false)
     expect(await twice.build().text()).toBe('c')
+  })
+
+  it('body() cancels the stream it replaces', async () => {
+    const body = trackedBody('x')
+    const builder = new ResponseBuilder().stream(body.stream).body(new TextEncoder().encode('bytes'))
+    expect(body.cancelled()).toBe(true)
+    expect(await builder.build().text()).toBe('bytes')
   })
 
   it('redirect() cancels the stream set before and drops it with its Content-Type', async () => {

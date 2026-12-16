@@ -24,6 +24,7 @@ import {
 } from '../src/index.js'
 import { Container } from '../src/di-container.js'
 import { assertWritableHeaders } from '../src/app/app.js'
+import { headersOf } from '../src/response.js'
 
 // Helper to make requests to the app
 async function request(
@@ -1826,6 +1827,202 @@ describe('Miia Application', () => {
       expect(res.status).toBe(204)
       expect(await res.text()).toBe('')
       expect(cancelled).toBe(true)
+    })
+  })
+
+  describe('ctx.res.getHeader() and ctx.res.body()', () => {
+    const bytes = new TextEncoder().encode('binary')
+    const png = () => new Blob([bytes], { type: 'image/png' })
+
+    it('getHeader() in a global middleware leaves the fast path of a returned value', async () => {
+      const builders: ResponseBuilder[] = []
+      const seen: (string | null)[] = []
+      const reader: Middleware = async (ctx, next) => {
+        seen.push(ctx.res.getHeader('cache-control'))
+        await next()
+        seen.push(ctx.res.getHeader('cache-control'))
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/plain')
+        plain(ctx: RequestContext) {
+          builders.push(ctx.res)
+          return { a: 1 }
+        }
+
+        @Get('/cached')
+        cached(ctx: RequestContext) {
+          ctx.res.header('Cache-Control', 'no-store')
+          return { a: 1 }
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M).use(reader)
+      const plain = await request(app, 'GET', '/plain')
+      expect(plain.headers.get('content-type')).toBe('application/json')
+      expect(await plain.json()).toEqual({ a: 1 })
+      expect(builders[0]._modified).toBe(false)
+      expect(headersOf(builders[0])).toBeNull()
+
+      const cached = await request(app, 'GET', '/cached')
+      expect(cached.headers.get('cache-control')).toBe('no-store')
+      expect(seen).toEqual([null, null, null, 'no-store'])
+    })
+
+    it('HEAD gets the status and headers of a GET, the type of a Blob included, and no body', async () => {
+      @Controller('/')
+      class Ctrl {
+        @Get('/bytes')
+        bytes(ctx: RequestContext) {
+          ctx.res.status(203).header('X-Kind', 'bytes').body(bytes)
+        }
+
+        @Get('/blob')
+        blob(ctx: RequestContext) {
+          ctx.res.status(203).header('X-Kind', 'blob').body(png())
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M)
+      for (const [path, type] of [
+        ['/bytes', null],
+        ['/blob', 'image/png'],
+      ] as const) {
+        const get = await request(app, 'GET', path)
+        expect(get.headers.get('content-type')).toBe(type)
+        expect(await get.text()).toBe('binary')
+
+        const head = await request(app, 'HEAD', path)
+        expect(head.status).toBe(203)
+        expect(head.headers.get('content-type')).toBe(type)
+        expect(head.headers.get('x-kind')).toBe(get.headers.get('x-kind'))
+        expect(await head.text()).toBe('')
+      }
+    })
+
+    it('a status without a body drops it with the headers that described it', async () => {
+      @Controller('/')
+      class Ctrl {
+        @Get('/no-content')
+        @Status(204)
+        noContent(ctx: RequestContext) {
+          ctx.res.header('Content-Length', String(bytes.length)).body(png())
+        }
+
+        @Get('/not-modified')
+        notModified(ctx: RequestContext) {
+          ctx.res
+            .header('ETag', '"x"')
+            .header('Content-Type', 'application/octet-stream')
+            .header('Content-Length', String(bytes.length))
+            .body(bytes)
+            .status(304)
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M)
+      for (const [path, status] of [
+        ['/no-content', 204],
+        ['/not-modified', 304],
+      ] as const) {
+        const res = await request(app, 'GET', path)
+        expect(res.status).toBe(status)
+        expect(await res.text()).toBe('')
+        expect(res.headers.get('content-type')).toBeNull()
+        expect(res.headers.get('content-length')).toBeNull()
+      }
+      expect((await request(app, 'GET', '/not-modified')).headers.get('etag')).toBe('"x"')
+    })
+
+    it('a body a middleware writes after the handler returned a Response replaces it', async () => {
+      let body: ReturnType<typeof trackedBody> | undefined
+      const late: Middleware = async (ctx, next) => {
+        await next()
+        ctx.res.body(png())
+      }
+
+      @Controller('/')
+      class Ctrl {
+        @Get('/file')
+        handler(_ctx: RequestContext) {
+          body = trackedBody('handler')
+          return new Response(body.stream, { headers: { 'Content-Type': 'text/plain' } })
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M).use(late)
+      const res = await request(app, 'GET', '/file')
+      expect(res.headers.get('content-type')).toBe('image/png')
+      expect(await res.text()).toBe('binary')
+      expect(body?.cancelled()).toBe(true)
+    })
+
+    it('redirect() after body() is the whole response, with no body', async () => {
+      @Controller('/')
+      class Ctrl {
+        @Get('/')
+        handler(ctx: RequestContext) {
+          ctx.res.header('Content-Length', String(bytes.length)).body(png()).redirect('/next')
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M)
+      const res = await request(app, 'GET', '/')
+      expect(res.status).toBe(302)
+      expect(res.headers.get('location')).toBe('/next')
+      expect(res.headers.get('content-type')).toBeNull()
+      expect(res.headers.get('content-length')).toBeNull()
+      expect(await res.text()).toBe('')
+    })
+
+    it('an error thrown after body() is the JSON error, without the headers of the body', async () => {
+      @Controller('/')
+      class Ctrl {
+        @Get('/bytes')
+        bytes(ctx: RequestContext) {
+          ctx.res
+            .header('X-Trace', '1')
+            .header('Content-Type', 'application/octet-stream')
+            .header('Content-Length', String(bytes.length))
+            .body(bytes)
+          throw new BadRequestException('no')
+        }
+
+        @Get('/blob')
+        blob(ctx: RequestContext) {
+          ctx.res.header('X-Trace', '1').header('Content-Length', String(bytes.length)).body(png())
+          throw new BadRequestException('no')
+        }
+      }
+
+      @Module({ controllers: [Ctrl] })
+      class M {}
+
+      const app = new Miia({ logger: false }).register(M)
+      for (const path of ['/bytes', '/blob']) {
+        const res = await request(app, 'GET', path)
+        expect(res.status).toBe(400)
+        expect(res.headers.get('content-type')).toBe('application/json')
+        expect(res.headers.get('content-length')).toBeNull()
+        expect(res.headers.get('x-trace')).toBe('1')
+        expect(await res.json()).toEqual({ statusCode: 400, error: 'Bad Request', message: 'no' })
+      }
     })
   })
 
