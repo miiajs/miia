@@ -1,8 +1,8 @@
 import type { Stats } from 'node:fs'
 
-// Weak ETag (W/"size-mtime"). RFC 7232 §2.3.2 forbids weak ETags from
-// validating If-Range, but Express/Fastify ignore that restriction - we
-// match the ecosystem behavior for compatibility.
+// Weak ETag (W/"size-mtime"). RFC 9110 §13.1.5 lets only a strong validator
+// match If-Range; the weak one is accepted there on purpose, as Express and
+// Fastify do.
 export function generateETag(stat: Stats): string {
   const size = stat.size.toString(16)
   const mtime = Math.floor(stat.mtimeMs).toString(16)

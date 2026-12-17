@@ -74,6 +74,9 @@ beforeAll(async () => {
 
   writeFileSync(join(tmpRoot, '.env'), 'SECRET=1')
   writeFileSync(join(tmpRoot, '.well-known', 'foo.txt'), 'wk')
+  writeFileSync(join(tmpRoot, '.well-known', '.secret'), 'wk secret')
+  mkdirSync(join(tmpRoot, 'foo', '.well-known'))
+  writeFileSync(join(tmpRoot, 'foo', '.well-known', 'x'), 'nested wk')
   writeFileSync(join(tmpRoot, 'foo', '.git', 'HEAD'), 'ref: refs/heads/main')
 
   writeFileSync(join(spaRoot, 'index.html'), '<!doctype html><title>spa</title>')
@@ -198,7 +201,7 @@ describe('serve-static - index serving + redirects', () => {
   it('redirects /static to /static/ with 301', async () => {
     const res = await defaultApp.fetch(new Request('http://localhost/static'))
     expect(res.status).toBe(301)
-    expect(res.headers.get('location')).toBe('http://localhost/static/')
+    expect(res.headers.get('location')).toBe('/static/')
   })
 
   it('returns 404 for /static when index is disabled', async () => {
@@ -215,7 +218,28 @@ describe('serve-static - index serving + redirects', () => {
   it('redirects a subdirectory without the trailing slash, keeping the query', async () => {
     const res = await defaultApp.fetch(new Request('http://localhost/static/docs?v=1'))
     expect(res.status).toBe(301)
-    expect(res.headers.get('location')).toBe('http://localhost/static/docs/?v=1')
+    expect(res.headers.get('location')).toBe('/static/docs/?v=1')
+  })
+
+  it('answers 404 for a file URL with a trailing slash, plain or encoded', async () => {
+    expect((await defaultApp.fetch(new Request('http://localhost/static/hello.txt/'))).status).toBe(404)
+    expect((await defaultApp.fetch(new Request('http://localhost/static/hello.txt%2F'))).status).toBe(404)
+    const dir = await defaultApp.fetch(new Request('http://localhost/static/docs/'))
+    expect(dir.status).toBe(200)
+    expect(await dir.text()).toBe('<title>docs</title>')
+  })
+
+  it('never sends a protocol-relative Location from a mount at the root', async () => {
+    const app = new Miia({ logger: false })
+    serveStatic(app, '', tmpRoot)
+    await app.init()
+    try {
+      const res = await app.fetch(new Request('http://localhost//docs'))
+      expect(res.status).toBe(301)
+      expect(res.headers.get('location')).toBe('/docs/')
+    } finally {
+      await app.destroy()
+    }
   })
 
   it('answers 404 for a subdirectory without an index file', async () => {
@@ -298,14 +322,128 @@ describe('serve-static - a request url that is not a URL on its own (invalid Hos
 })
 
 describe('serve-static - Cache-Control', () => {
-  it('omits Cache-Control by default', async () => {
+  it('sends max-age=0 by default', async () => {
     const res = await defaultApp.fetch(new Request('http://localhost/static/hello.txt'))
-    expect(res.headers.get('cache-control')).toBeNull()
+    expect(res.headers.get('cache-control')).toBe('max-age=0')
   })
 
   it('sets Cache-Control when maxAge is provided', async () => {
     const res = await cacheApp.fetch(new Request('http://localhost/static/hello.txt'))
     expect(res.headers.get('cache-control')).toBe('public, max-age=3600')
+  })
+
+  it('gives a 304 what its 200 gets', async () => {
+    for (const [app, value] of [
+      [defaultApp, 'max-age=0'],
+      [cacheApp, 'public, max-age=3600'],
+    ] as const) {
+      const file = await app.fetch(new Request('http://localhost/static/hello.txt'))
+      const notModified = await app.fetch(
+        new Request('http://localhost/static/hello.txt', { headers: { 'If-None-Match': file.headers.get('etag')! } }),
+      )
+      expect(notModified.status).toBe(304)
+      expect(notModified.headers.get('cache-control')).toBe(value)
+    }
+  })
+
+  it('sends max-age=0 on a 416 and a redirect, whatever maxAge is', async () => {
+    const unsatisfiable = await cacheApp.fetch(
+      new Request('http://localhost/static/big.bin', { headers: { Range: 'bytes=2000-' } }),
+    )
+    expect(unsatisfiable.status).toBe(416)
+    expect(unsatisfiable.headers.get('cache-control')).toBe('max-age=0')
+    for (const path of ['/static', '/static/docs']) {
+      const redirect = await cacheApp.fetch(new Request(`http://localhost${path}`))
+      expect(redirect.status).toBe(301)
+      expect(redirect.headers.get('cache-control')).toBe('max-age=0')
+    }
+  })
+
+  it('answers the fallback with no-cache, never maxAge, and always whole', async () => {
+    const app = await makeApp(spaRoot, { fallback: 'index.html', maxAge: 31536000 })
+    const page = (headers: Record<string, string> = {}) =>
+      app.fetch(new Request('http://localhost/static/about', { headers: { Accept: 'text/html', ...headers } }))
+    try {
+      const asset = await app.fetch(new Request('http://localhost/static/app.js'))
+      expect(asset.headers.get('cache-control')).toBe('public, max-age=31536000')
+
+      const first = await page()
+      expect(first.status).toBe(200)
+      expect(first.headers.get('cache-control')).toBe('no-cache')
+
+      const notModified = await page({ 'If-None-Match': first.headers.get('etag')! })
+      expect(notModified.status).toBe(304)
+      expect(notModified.headers.get('cache-control')).toBe('no-cache')
+
+      const ranged = await page({ Range: 'bytes=0-3' })
+      expect(ranged.status).toBe(200)
+      expect(ranged.headers.get('accept-ranges')).toBeNull()
+      expect(ranged.headers.get('content-range')).toBeNull()
+      expect(await ranged.text()).toBe('<!doctype html><title>spa</title>')
+
+      const unsatisfiable = await page({ Range: 'bytes=9999-' })
+      expect(unsatisfiable.status).toBe(200)
+    } finally {
+      await app.destroy()
+    }
+  })
+})
+
+describe('serve-static - Cache-Control set by middleware', () => {
+  async function noStoreApp(options: ServeStaticOptions): Promise<Miia> {
+    const app = new Miia({ logger: false })
+    app.use(async (ctx, next) => {
+      ctx.res.header('Cache-Control', 'no-store')
+      await next()
+    })
+    serveStatic(app, '/static', tmpRoot, { fallback: 'index.html', ...options })
+    await app.init()
+    return app
+  }
+
+  async function answers(app: Miia): Promise<Record<string, Response>> {
+    const get = (path: string, headers: Record<string, string> = {}) =>
+      app.fetch(new Request(`http://localhost${path}`, { headers }))
+    const file = await get('/static/hello.txt')
+    return {
+      file,
+      notModified: await get('/static/hello.txt', { 'If-None-Match': file.headers.get('etag')! }),
+      unsatisfiable: await get('/static/big.bin', { Range: 'bytes=2000-' }),
+      rootRedirect: await get('/static'),
+      redirect: await get('/static/docs'),
+      fallback: await get('/static/about', { Accept: 'text/html' }),
+    }
+  }
+
+  it('keeps it on every answer with maxAge 0', async () => {
+    const app = await noStoreApp({})
+    try {
+      const res = await answers(app)
+      expect(res.notModified.status).toBe(304)
+      expect(res.unsatisfiable.status).toBe(416)
+      expect(res.redirect.status).toBe(301)
+      expect(await res.fallback.text()).toContain('<title>home</title>')
+      for (const [name, r] of Object.entries(res)) {
+        expect([name, r.headers.get('cache-control')]).toEqual([name, 'no-store'])
+      }
+    } finally {
+      await app.destroy()
+    }
+  })
+
+  it('replaces it with maxAge on a file and its 304 only', async () => {
+    const app = await noStoreApp({ maxAge: 3600 })
+    try {
+      const res = await answers(app)
+      expect(res.file.headers.get('cache-control')).toBe('public, max-age=3600')
+      expect(res.notModified.status).toBe(304)
+      expect(res.notModified.headers.get('cache-control')).toBe('public, max-age=3600')
+      for (const name of ['unsatisfiable', 'rootRedirect', 'redirect', 'fallback']) {
+        expect([name, res[name].headers.get('cache-control')]).toEqual([name, 'no-store'])
+      }
+    } finally {
+      await app.destroy()
+    }
   })
 })
 
@@ -559,12 +697,35 @@ describe('serve-static - Range requests', () => {
     expect(res.status).toBe(416)
   })
 
-  it('returns 200 with empty body for bytes=0- on empty file', async () => {
+  it('returns 416 for bytes=0- on empty file', async () => {
     const res = await defaultApp.fetch(
       new Request('http://localhost/static/empty.bin', { headers: { Range: 'bytes=0-' } }),
     )
+    expect(res.status).toBe(416)
+    expect(res.headers.get('content-range')).toBe('bytes */0')
+  })
+
+  it('returns 200 with empty body for a suffix range on empty file', async () => {
+    const res = await defaultApp.fetch(
+      new Request('http://localhost/static/empty.bin', { headers: { Range: 'bytes=-5' } }),
+    )
     expect(res.status).toBe(200)
     expect(await res.text()).toBe('')
+  })
+
+  it('matches the unit in any case', async () => {
+    const res = await defaultApp.fetch(
+      new Request('http://localhost/static/big.bin', { headers: { Range: 'Bytes=0-9' } }),
+    )
+    expect(res.status).toBe(206)
+    expect(await res.text()).toBe('0123456789')
+  })
+
+  it('returns 416 for bytes=-0', async () => {
+    const res = await defaultApp.fetch(
+      new Request('http://localhost/static/big.bin', { headers: { Range: 'bytes=-0' } }),
+    )
+    expect(res.status).toBe(416)
   })
 })
 
@@ -574,8 +735,23 @@ describe('serve-static - Dotfiles', () => {
     expect(res.status).toBe(404)
   })
 
-  it('returns 404 for .well-known by default', async () => {
+  it('serves .well-known as the first segment by default', async () => {
     const res = await defaultApp.fetch(new Request('http://localhost/static/.well-known/foo.txt'))
+    expect(res.status).toBe(200)
+    expect(await res.text()).toBe('wk')
+  })
+
+  it('still blocks a dotfile inside .well-known and .well-known deeper in the path', async () => {
+    for (const path of ['/static/.well-known/.secret', '/static/foo/.well-known/x']) {
+      expect((await defaultApp.fetch(new Request(`http://localhost${path}`))).status).toBe(404)
+      expect((await dotfilesApp.fetch(new Request(`http://localhost${path}`))).status).toBe(200)
+    }
+  })
+
+  it('does not fall back to index.html under .well-known', async () => {
+    const res = await dotfilesFallbackApp.fetch(
+      new Request('http://localhost/static/.well-known/missing', { headers: { Accept: 'text/html' } }),
+    )
     expect(res.status).toBe(404)
   })
 
@@ -600,8 +776,15 @@ describe('serve-static - Dotfiles', () => {
   it('throws at startup when fallback path contains a dotfile and dotfiles are disabled', async () => {
     expect(() => {
       const tmp = new Miia({ logger: false })
-      serveStatic(tmp, '/x', tmpRoot, { fallback: '.well-known/foo.html' })
+      serveStatic(tmp, '/x', tmpRoot, { fallback: '.hidden/x.html' })
     }).toThrow(/dotfile/)
+  })
+
+  it('accepts a fallback under .well-known at startup', () => {
+    expect(() => {
+      const tmp = new Miia({ logger: false })
+      serveStatic(tmp, '/x', tmpRoot, { fallback: '.well-known/x.html' })
+    }).not.toThrow()
   })
 })
 
@@ -707,7 +890,7 @@ describe('serve-static - SPA fallback', () => {
   it('serves real asset normally when present', async () => {
     const res = await fallbackApp.fetch(new Request('http://localhost/static/app.js'))
     expect(res.status).toBe(200)
-    expect(res.headers.get('content-type')).toContain('application/javascript')
+    expect(res.headers.get('content-type')).toBe('text/javascript; charset=utf-8')
   })
 
   it('returns 404 when fallback file itself is missing', async () => {
@@ -752,7 +935,7 @@ describe('serve-static - the response is written through ctx.res', () => {
 
       const redirect = await get('/static')
       expect(redirect.status).toBe(301)
-      expect(redirect.headers.get('location')).toBe('http://localhost/static/')
+      expect(redirect.headers.get('location')).toBe('/static/')
       expect(redirect.headers.get('access-control-allow-origin')).toBe('*')
     } finally {
       await app.destroy()
