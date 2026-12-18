@@ -1,12 +1,13 @@
-import { afterAll, beforeAll, describe, expect, it, spyOn } from 'bun:test'
-import * as fs from 'node:fs'
+import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { RequestContext } from '@miiajs/core'
 import { Controller, Get, Miia, Module, NotFoundException, Status, cors } from '@miiajs/core'
+import { createHandler } from '../src/handler.js'
 import { type ServeStaticOptions, createStaticHandler, serveStatic } from '../src/index.js'
+import { countingSource } from './counting-source.js'
 
 let base: string
 let tmpRoot: string
@@ -942,30 +943,33 @@ describe('serve-static - the response is written through ctx.res', () => {
     }
   })
 
-  it('opens the file only for a body that goes out', async () => {
-    const opens = spyOn(fs, 'createReadStream')
+  it('reads the file only for a body that goes out', async () => {
+    const source = countingSource(tmpRoot)
+    const app = new Miia({ logger: false })
+    app.addRoute('GET', '/static/*', createHandler(source))
+    await app.init()
     try {
-      const head = await defaultApp.fetch(new Request('http://localhost/static/hello.txt', { method: 'HEAD' }))
+      const head = await app.fetch(new Request('http://localhost/static/hello.txt', { method: 'HEAD' }))
       expect(head.headers.get('content-length')).toBe('11')
       const etag = head.headers.get('etag')!
-      const notModified = await defaultApp.fetch(
+      const notModified = await app.fetch(
         new Request('http://localhost/static/hello.txt', { headers: { 'If-None-Match': etag } }),
       )
       expect(notModified.status).toBe(304)
-      const unsatisfiable = await defaultApp.fetch(
+      const unsatisfiable = await app.fetch(
         new Request('http://localhost/static/big.bin', { headers: { Range: 'bytes=2000-3000' } }),
       )
       expect(unsatisfiable.status).toBe(416)
-      const empty = await defaultApp.fetch(new Request('http://localhost/static/empty.bin'))
+      const empty = await app.fetch(new Request('http://localhost/static/empty.bin'))
       expect(empty.status).toBe(200)
       expect(empty.headers.get('content-length')).toBe('0')
-      expect(opens).not.toHaveBeenCalled()
+      expect(source.calls.body).toEqual([])
 
-      const file = await defaultApp.fetch(new Request('http://localhost/static/hello.txt'))
+      const file = await app.fetch(new Request('http://localhost/static/hello.txt'))
       expect(await file.text()).toBe('hello world')
-      expect(opens).toHaveBeenCalledTimes(1)
+      expect(source.calls.body).toHaveLength(1)
     } finally {
-      opens.mockRestore()
+      await app.destroy()
     }
   })
 
@@ -1006,6 +1010,61 @@ describe('serve-static - the response is written through ctx.res', () => {
         const head = await app.fetch(new Request(`http://localhost${prefix}/hello.txt`, { method: 'HEAD' }))
         expect(head.status).toBe(200)
       }
+    } finally {
+      await app.destroy()
+    }
+  })
+})
+
+describe('serve-static - a file that vanishes before it is read', () => {
+  let root: string
+
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), 'miia-static-vanish-'))
+    writeFileSync(join(root, 'index.html'), '<title>spa</title>')
+  })
+
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  async function vanishingApp(name: string, options?: ServeStaticOptions): Promise<Miia> {
+    writeFileSync(join(root, name), 'gone soon')
+    const source = countingSource(root, 'other')
+    source.beforeBody = (abs) => {
+      if (abs.endsWith(name)) rmSync(abs, { force: true })
+    }
+    const app = new Miia({ logger: false })
+    app.addRoute('GET', '/static/*', createHandler(source, options))
+    await app.init()
+    return app
+  }
+
+  it('answers 404 without the headers of the file', async () => {
+    const app = await vanishingApp('gone.txt')
+    try {
+      const res = await app.fetch(new Request('http://localhost/static/gone.txt'))
+      expect(res.status).toBe(404)
+      expect((await res.json()).message).toBe('Cannot GET /static/gone.txt')
+      for (const name of ['etag', 'last-modified', 'accept-ranges', 'content-range', 'cache-control']) {
+        expect([name, res.headers.get(name)]).toEqual([name, null])
+      }
+      expect(res.headers.get('content-type')).toBe('application/json')
+    } finally {
+      await app.destroy()
+    }
+  })
+
+  it('falls back when fallback is set', async () => {
+    const app = await vanishingApp('page.html', { fallback: 'index.html' })
+    try {
+      const res = await app.fetch(
+        new Request('http://localhost/static/page.html', { headers: { Accept: 'text/html' } }),
+      )
+      expect(res.status).toBe(200)
+      expect(res.headers.get('cache-control')).toBe('no-cache')
+      expect(res.headers.get('accept-ranges')).toBeNull()
+      expect(await res.text()).toBe('<title>spa</title>')
     } finally {
       await app.destroy()
     }
