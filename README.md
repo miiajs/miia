@@ -85,7 +85,7 @@ await app.listen(3000)
 |---------|-------------|
 | `@miiajs/core` | DI, decorators, router, middleware, exceptions |
 | `@miiajs/config` | ConfigModule, ConfigService, validated env |
-| `@miiajs/serve-static` | Static file serving with Range, ETag, charset, SPA fallback |
+| `@miiajs/serve-static` | Static file serving with a path cache, Range, ETag, charset, clean URLs, precompressed files, 404 page, SPA fallback |
 | `@miiajs/node-server` | Node.js HTTP server |
 | `@miiajs/auth` | Auth primitives - `AuthProvider`, `AuthGuard`, token extractors |
 | `@miiajs/jwt` | Injectable JWT sign/verify service (jose wrapper) |

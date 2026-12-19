@@ -1,6 +1,6 @@
 # @miiajs/serve-static
 
-Static file serving for MiiaJS - Range, weak ETag, conditional GET, charset, SPA fallback, dotfile guard.
+Static file serving for MiiaJS - path cache, Range, weak ETag, conditional GET, charset, clean URLs, precompressed files, 404 page, SPA fallback, dotfile guard.
 
 ## Installation
 

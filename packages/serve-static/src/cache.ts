@@ -2,16 +2,31 @@ export interface StaticEntry {
   readonly key: string
   /** A directory URL without the trailing slash: answers 301 */
   readonly redirect: boolean
-  /** The file served: the file itself or a directory's index */
+  /** The file served: the file itself, a directory's index or the file with an extension added */
   readonly target: string
   contentType: string
+  /** What `cacheControl()` returned; undefined without the option */
+  cacheControl: string | null | undefined
   size: number
   mtimeMs: number
   etag: string
   lastModified: string
   /** The bytes of `target`, valid while size and mtimeMs match */
   bytes: Uint8Array<ArrayBuffer> | null
+  /** Precompressed files next to `target`, in the server's order; null - none */
+  variants: Variant[] | null
   resolvedAt: number
+}
+
+export interface Variant {
+  readonly encoding: 'br' | 'zstd' | 'gzip'
+  /** Its bit in what a request accepts */
+  readonly bit: number
+  readonly abs: string
+  size: number
+  mtimeMs: number
+  etag: string
+  lastModified: string
 }
 
 export interface Lookup {

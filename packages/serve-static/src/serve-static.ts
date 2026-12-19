@@ -7,6 +7,10 @@ export interface ServeStaticOptions {
   index?: string | false
   /** Cache-Control max-age in seconds (default: 0) */
   maxAge?: number
+  /** `immutable` when maxAge > 0 (default: false) */
+  immutable?: boolean
+  /** Cache-Control of a file, wins over maxAge / immutable; null - no header. Called when the entry is built, with the relative posix path of the file served (`_nuxt/app.js`) */
+  cacheControl?: (path: string) => string | null
   /** Custom MIME type resolver. Falls back to built-in map when omitted */
   getMimeType?: (path: string) => string
   /** Send ETag and Last-Modified, honor If-None-Match / If-Modified-Since (default: true) */
@@ -15,6 +19,14 @@ export interface ServeStaticOptions {
   dotfiles?: boolean
   /** Path inside `root` to serve when the requested file is missing and the request looks like a SPA navigation (default: false) */
   fallback?: string | false
+  /** A file in `root` sent with status 404 when nothing is found; checked for dotfiles at startup, like fallback (default: false) */
+  notFound?: string | false
+  /** For a path with no extension and no trailing slash: ['html'] or ['.html'] serves /about from about.html */
+  extensions?: string[]
+  /** A directory without the trailing slash -> 301 (default: true); false - its index at once */
+  redirect?: boolean
+  /** A ready .br / .zst / .gz next to the file, when the client accepts it (default: false) */
+  precompressed?: boolean
   /** Cache of resolved paths and their headers (default: true); false - realpath + stat on every request */
   cache?: boolean | StaticCacheOptions
 }
@@ -59,13 +71,35 @@ function checkCacheOptions(cache: unknown): void {
   }
 }
 
+function checkPage(name: 'fallback' | 'notFound', page: string | false, dotfiles: boolean): void {
+  if (page !== false && !dotfiles && containsDotSegment(page)) {
+    throw new Error(`[serve-static] ${name} '${page}' contains a dotfile segment but dotfiles are disabled`)
+  }
+}
+
+function checkExtensions(extensions: unknown): void {
+  if (extensions === undefined) return
+  if (!Array.isArray(extensions)) {
+    throw new TypeError('[serve-static] extensions must be an array of strings')
+  }
+  for (const ext of extensions) {
+    const name = typeof ext === 'string' && ext.startsWith('.') ? ext.slice(1) : ext
+    if (typeof name !== 'string' || name === '' || /[./\\]/.test(name)) {
+      throw new TypeError(`[serve-static] extensions: '${String(ext)}' is not an extension such as 'html' or '.html'`)
+    }
+  }
+}
+
 export function createStaticHandler(
   root: string,
   options: ServeStaticOptions = {},
 ): (ctx: RequestContext) => Promise<void> {
-  const { fallback = false, dotfiles = false } = options
-  if (fallback !== false && !dotfiles && containsDotSegment(fallback)) {
-    throw new Error(`[serve-static] fallback '${fallback}' contains a dotfile segment but dotfiles are disabled`)
+  const { fallback = false, notFound = false, dotfiles = false } = options
+  checkPage('fallback', fallback, dotfiles)
+  checkPage('notFound', notFound, dotfiles)
+  checkExtensions(options.extensions)
+  if (options.cacheControl !== undefined && typeof options.cacheControl !== 'function') {
+    throw new TypeError('[serve-static] cacheControl must be a function')
   }
   checkCacheOptions(options.cache)
 
