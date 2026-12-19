@@ -1,7 +1,7 @@
 /**
  * Generates projects outside the repo against the packed packages and runs them for real:
- * install, check, tests, build, start with HTTP probes and `dev` stopped by Ctrl+C on Bun, Node.js
- * and Deno, and the generated app on workerd.
+ * install, check, tests, build, start with HTTP probes, `dev` and `start` stopped by Ctrl+C on Bun,
+ * Node.js and Deno, and the generated app on workerd.
  *
  *   bun run cli:e2e [--only a,b] [--keep]
  *
@@ -159,8 +159,8 @@ function stepName(step: Step): string {
       return 'install'
     case 'start':
       return 'start'
-    case 'dev':
-      return 'dev'
+    case 'stop':
+      return step.script
     case 'shell':
       return step.command.split(' ').slice(0, 2).join(' ')
     case 'customize':
@@ -184,8 +184,8 @@ async function runStep(scenario: Scenario, step: Step, projectDir: string, log: 
       return exec(`${scenario.installWith} install`, { cwd: projectDir, log })
     case 'start':
       return startAndProbe(scenario, step.probes, projectDir, log)
-    case 'dev':
-      return devAndInterrupt(scenario, step.prints, projectDir, log)
+    case 'stop':
+      return interrupt(scenario, step, projectDir, log)
     case 'customize':
       return customizeProject(step, projectDir)
   }
@@ -256,22 +256,41 @@ async function startAndProbe(
   }
 }
 
-async function devAndInterrupt(scenario: Scenario, prints: string, projectDir: string, log: string): Promise<void> {
+async function interrupt(
+  scenario: Scenario,
+  { script, prints }: Extract<Step, { kind: 'stop' }>,
+  projectDir: string,
+  log: string,
+): Promise<void> {
   // `exec`: a shell in the group would die of the SIGINT and hide the exit code
-  const { child, out, stop } = await launch(`exec ${runScriptCommand(scenario.pm, 'dev')}`, projectDir, log)
+  const { child, out, stop } = await launch(`exec ${runScriptCommand(scenario.pm, script)}`, projectDir, log)
   try {
     let output = ''
-    child.stdout?.on('data', (chunk) => (output += chunk))
+    // Either signal: the SIGTERM `miia start` forwards can reach the app before the SIGINT
+    const received = new Promise<'received'>((resolve) =>
+      child.stdout?.on('data', (chunk) => {
+        output += chunk
+        if (/Received SIG(INT|TERM)/.test(output)) resolve('received')
+      }),
+    )
     // 'close', not 'exit': a watcher left behind still holds the output
     const closed = new Promise<number | NodeJS.Signals | null>((resolve) =>
       child.once('close', (code, signal) => resolve(code ?? signal)),
     )
-    out.write('SIGINT\n')
-    process.kill(-(child.pid as number), 'SIGINT')
+    const ctrlC = () => {
+      out.write('SIGINT\n')
+      process.kill(-(child.pid as number), 'SIGINT')
+    }
+    ctrlC()
     const timeout = new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 5_000))
+    if (script === 'start') {
+      const first = await Promise.race([received, closed, timeout])
+      if (first !== 'received') throw new Error(`the app did not print that it received a signal (${first})`)
+      ctrlC()
+    }
     const result = await Promise.race([closed, timeout])
-    if (result === 'timeout') throw new Error('dev is still running 5s after SIGINT')
-    if (result !== 0) throw new Error(`dev exited with ${result} on SIGINT`)
+    if (result === 'timeout') throw new Error(`${script} is still running 5s after SIGINT`)
+    if (result !== 0) throw new Error(`${script} exited with ${result} on SIGINT`)
     if (!output.includes(prints)) throw new Error(`the app was cut before it printed "${prints}"`)
   } finally {
     await stop()

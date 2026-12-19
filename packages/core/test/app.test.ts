@@ -3176,7 +3176,7 @@ describe('Miia Application', () => {
     beforeEach(() => {
       exitCode = null
       exitCalled = false
-      // No throw - handler is `void handler(signal)` from process.once, so a
+      // No throw - handler is `void handler(signal)` from process.on, so a
       // throw would surface as an unhandled rejection in the test runner.
       // Recording a no-op exit lets the handler complete naturally.
       process.exit = (code?: number) => {

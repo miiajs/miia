@@ -21,8 +21,11 @@ export type Step =
   | { kind: 'install' }
   /** The start script on a free PORT, polled until GET / answers, then the probes */
   | { kind: 'start'; probes: Probe[] }
-  /** The dev script until GET / answers, then Ctrl+C: it must exit with 0 soon and the app must print the line */
-  | { kind: 'dev'; prints: string }
+  /**
+   * The dev or start script until GET / answers, then Ctrl+C - on `start` a second one during the shutdown, like the
+   * duplicate from `npm run`: it must exit with 0 soon and the app must print the line
+   */
+  | { kind: 'stop'; script: 'dev' | 'start'; prints: string }
   | { kind: 'shell'; command: string }
   /** Writes files and adds to package.json, before the project is installed */
   | {
@@ -50,7 +53,7 @@ export const run = (script: string): Step => ({ kind: 'run', script })
 export const miia = (...args: string[]): Step => ({ kind: 'miia', args })
 export const install = (): Step => ({ kind: 'install' })
 export const start = (...probes: Probe[]): Step => ({ kind: 'start', probes })
-export const dev = (prints: string): Step => ({ kind: 'dev', prints })
+export const stop = (script: 'dev' | 'start', prints: string): Step => ({ kind: 'stop', script, prints })
 export const shell = (command: string): Step => ({ kind: 'shell', command })
 export const customize = (change: Omit<Extract<Step, { kind: 'customize' }>, 'kind'>): Step => ({
   kind: 'customize',
@@ -193,7 +196,7 @@ class MainModule {}
 
 const app = new Miia().register(MainModule)
 
-await app.listen(Number(process.env.PORT), process.env.HOST${runtime === 'node' ? ', serve' : ''})
+await app.listen(Number(process.env.PORT), process.env.HOST ?? '127.0.0.1'${runtime === 'node' ? ', serve' : ''})
 `,
     },
   })
@@ -401,24 +404,24 @@ export const scenarios: Scenario[] = [
     ],
   },
   {
-    name: 'dev-bun',
+    name: 'stop-bun',
     runtime: 'bun',
     pm: 'bun',
     installWith: 'bun',
-    steps: [slowShutdown('bun'), install(), dev(SHUTDOWN_LINE)],
+    steps: [slowShutdown('bun'), install(), stop('dev', SHUTDOWN_LINE), stop('start', SHUTDOWN_LINE)],
   },
   {
-    name: 'dev-node',
+    name: 'stop-node',
     runtime: 'node',
     pm: 'npm',
     installWith: 'npm',
-    steps: [slowShutdown('node'), install(), dev(SHUTDOWN_LINE)],
+    steps: [slowShutdown('node'), install(), stop('dev', SHUTDOWN_LINE), run('build'), stop('start', SHUTDOWN_LINE)],
   },
   {
-    name: 'dev-deno',
+    name: 'stop-deno',
     runtime: 'deno',
     pm: 'deno',
     installWith: 'npm',
-    steps: [slowShutdown('deno'), install(), dev(SHUTDOWN_LINE)],
+    steps: [slowShutdown('deno'), install(), stop('dev', SHUTDOWN_LINE), stop('start', SHUTDOWN_LINE)],
   },
 ]

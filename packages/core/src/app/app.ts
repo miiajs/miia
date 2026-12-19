@@ -53,6 +53,7 @@ export interface MiiaOptions {
    * - `true` (default) - `['SIGTERM', 'SIGINT', 'SIGHUP']`, SIGHUP skipped on Windows
    * - `false` or `[]` - none; call `destroy()` yourself
    * - `NodeJS.Signals[]` - these signals only
+   * The first of them starts the shutdown, later ones are ignored until the process exits.
    * Details: /docs/core-concepts/app-lifecycle
    */
   shutdownHooks?: boolean | NodeJS.Signals[]
@@ -142,7 +143,10 @@ export class Miia {
   private shutdownInProgress = false
   /** The shutdown in progress: a concurrent destroy() shares it. */
   private destroying?: Promise<void>
-  /** The listeners listen() added, removed by destroy(): otherwise every instance that listens leaks one per signal. */
+  /**
+   * The listeners listen() added. A destroy() the app calls itself removes them: otherwise every instance that
+   * listens leaks one per signal. One started by a signal keeps them.
+   */
   private registeredShutdownHandlers: Array<{ signal: NodeJS.Signals; listener: NodeJS.SignalsListener }> = []
 
   constructor(options?: MiiaOptions) {
@@ -401,13 +405,17 @@ export class Miia {
   }
 
   private async runDestroy(): Promise<void> {
-    const emitter: NodeJS.EventEmitter = process
-    for (const { signal, listener } of this.registeredShutdownHandlers) {
-      emitter.off(signal, listener)
+    // Started by a signal, the handlers stay until process.exit(): one Ctrl+C or `systemctl stop` can deliver a
+    // second signal, and without a handler it would kill the process in the middle of the shutdown
+    if (!this.shutdownInProgress) {
+      const emitter: NodeJS.EventEmitter = process
+      for (const { signal, listener } of this.registeredShutdownHandlers) {
+        emitter.off(signal, listener)
+      }
+      this.registeredShutdownHandlers = []
+      // Allow re-registration on subsequent listen() (rare reload patterns).
+      this.shutdownHandlersRegistered = false
     }
-    this.registeredShutdownHandlers = []
-    // Allow re-registration on subsequent listen() (rare reload patterns).
-    this.shutdownHandlersRegistered = false
 
     const failures: ShutdownFailure[] = []
     // Taken before the call: a second destroy() must not close the server again.
@@ -446,7 +454,7 @@ export class Miia {
       ? this.shutdownHooksOption
       : ['SIGTERM', 'SIGINT', 'SIGHUP']
 
-    // Windows has no SIGHUP and process.once('SIGHUP') warns there: skipped silently
+    // Windows has no SIGHUP and process.on('SIGHUP') warns there: skipped silently
     const signals = requested.filter((sig) => {
       if (process.platform === 'win32' && sig === 'SIGHUP') return false
       return true
@@ -474,7 +482,7 @@ export class Miia {
       const listener: NodeJS.SignalsListener = () => {
         void handler(signal)
       }
-      process.once(signal, listener)
+      process.on(signal, listener)
       this.registeredShutdownHandlers.push({ signal, listener })
     }
   }

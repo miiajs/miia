@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'bun:test'
+import { spawn } from 'node:child_process'
+import { join } from 'node:path'
 import type { LoggerService } from '../src/index.js'
 import { Controller, createToken, inject, Injectable, Logger, Miia, Module, provider } from '../src/index.js'
 
@@ -480,4 +482,46 @@ describe('shutdown without a complete init()', () => {
       'Service.onDestroy',
     ])
   })
+})
+
+const slowShutdownApp = join(import.meta.dir, 'fixtures', 'slow-shutdown-app.ts')
+
+// In a process of its own: the default action of a signal without a handler is the OS's, process.emit() has none
+describe.skipIf(process.platform === 'win32')('a second signal during the shutdown', () => {
+  it.each(['SIGTERM', 'SIGINT'] as const)(
+    'ignores %s after SIGINT and runs the hooks to their end',
+    async (second) => {
+      const child = spawn(process.execPath, [slowShutdownApp], { stdio: ['ignore', 'pipe', 'inherit'] })
+      let output = ''
+      let ended = false
+      child.stdout.on('data', (chunk) => (output += chunk))
+      const closed = new Promise<number | NodeJS.Signals | null>((resolve) =>
+        child.on('close', (code, signal) => {
+          ended = true
+          resolve(code ?? signal)
+        }),
+      )
+      const waitFor = async (text: string) => {
+        while (!output.includes(text)) {
+          if (ended) throw new Error(`the app ended without "${text}" in its output:\n${output}`)
+          await Bun.sleep(5)
+        }
+      }
+      // The deadline of every wait below
+      const deadline = setTimeout(() => child.kill('SIGKILL'), 10_000)
+      try {
+        await waitFor('app ready')
+        child.kill('SIGINT')
+        await waitFor('Received SIGINT')
+        child.kill(second)
+        expect(await closed).toBe(0)
+        expect(output).toContain('slow shutdown done')
+        expect(output).toContain('Shutdown complete')
+      } finally {
+        clearTimeout(deadline)
+        child.kill('SIGKILL')
+      }
+    },
+    { timeout: 15_000 },
+  )
 })

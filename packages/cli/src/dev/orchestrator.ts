@@ -71,10 +71,10 @@ export async function startDev(options: DevOptions): Promise<number> {
     const decision = policy(signal)
     if (decision === 'forward') {
       stopping = true
-      // Not the group: `node --watch` forwards the signal, and a second one would cut the app's shutdown
+      // Not the group: `node --watch` forwards the signal, and a second one kills an app with its own one-shot handler
       server.kill(stopSignal)
       tsc.kill('SIGTERM')
-      // Deno's watcher can miss a SIGINT while the app starts. SIGTERM is never repeated: it would cut a long shutdown
+      // Deno's watcher can miss a SIGINT while the app starts. SIGTERM is never repeated, for the same reason
       if (stopSignal !== 'SIGTERM') {
         repeatTimer = setInterval(() => server.kill(stopSignal), REPEAT_EVERY_MS)
         repeatTimer.unref()
