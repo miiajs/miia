@@ -220,6 +220,18 @@ describe('add-ons', () => {
     expect(ctx.tree.read('README.md')).toBe(readme)
   })
 
+  it('drizzle-mysql lets mysql2 fetch the RSA key of a local server', () => {
+    const mysql = generate('bun', ['drizzle-mysql']).files
+    const url = 'DATABASE_URL=mysql://root:root@localhost:3306/demo_app?allowPublicKeyRetrieval=true'
+    expect(mysql['.env.example']).toContain(url)
+    expect(mysql['.env']).toContain(url)
+    expect(mysql['README.md']).toContain("`allowPublicKeyRetrieval=true` lets mysql2 fetch the server's RSA key")
+
+    const postgres = generate('bun', ['drizzle-postgres']).files
+    expect(postgres['.env.example']).not.toContain('allowPublicKeyRetrieval')
+    expect(postgres['README.md']).not.toContain('allowPublicKeyRetrieval')
+  })
+
   describe('jwt-auth with a database', () => {
     const databases = ['drizzle-postgres', 'drizzle-mysql', 'drizzle-sqlite', 'papr', 'mongoose']
     const store = (path: string) =>

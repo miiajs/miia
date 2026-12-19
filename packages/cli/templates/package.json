@@ -26,7 +26,7 @@
     "jose": "^6.2.12",
     "mongodb": "^7.7.0",
     "mongoose": "^9.11.2",
-    "mysql2": "^3.24.6",
+    "mysql2": "^3.27.0",
     "papr": "^17.1.1",
     "postgres": "^3.4.9",
     "swagger-ui-dist": "^5.34.0",

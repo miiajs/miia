@@ -1756,13 +1756,13 @@ exports[`add-ons drizzle-mysql on bun 1`] = `
   ".env": 
 "HOST=0.0.0.0
 PORT=3000
-DATABASE_URL=mysql://root:root@localhost:3306/demo_app
+DATABASE_URL=mysql://root:root@localhost:3306/demo_app?allowPublicKeyRetrieval=true
 "
 ,
   ".env.example": 
 "HOST=0.0.0.0
 PORT=3000
-DATABASE_URL=mysql://root:root@localhost:3306/demo_app
+DATABASE_URL=mysql://root:root@localhost:3306/demo_app?allowPublicKeyRetrieval=true
 "
 ,
   "README.md": 
@@ -1786,7 +1786,7 @@ Environment variables are validated by \`src/env.schema.ts\` and read through \`
 
 ## Database
 
-The app connects to \`DATABASE_URL\` in \`.env\`, by default \`mysql://root:root@localhost:3306/demo_app\`.
+The app connects to \`DATABASE_URL\` in \`.env\`, by default \`mysql://root:root@localhost:3306/demo_app?allowPublicKeyRetrieval=true\`. \`allowPublicKeyRetrieval=true\` lets mysql2 fetch the server's RSA key, which MySQL asks for on the first login after each start when the connection has no TLS. Keep it for a local server; for any other, connect over TLS and drop it (https://miiajs.com/docs/packages/drizzle#supported-databases).
 
 Start MySQL with a \`demo_app\` database, for example in Docker:
 
@@ -1863,7 +1863,7 @@ export default defineConfig({
     "@miiajs/core": "^0.0.0-test",
     "@miiajs/drizzle": "^0.0.0-test",
     "drizzle-orm": "^0.45.4",
-    "mysql2": "^3.24.6",
+    "mysql2": "^3.27.0",
     "zod": "^4.3.6"
   },
   "devDependencies": {
@@ -1947,13 +1947,13 @@ exports[`add-ons drizzle-mysql on node 1`] = `
   ".env": 
 "HOST=0.0.0.0
 PORT=3000
-DATABASE_URL=mysql://root:root@localhost:3306/demo_app
+DATABASE_URL=mysql://root:root@localhost:3306/demo_app?allowPublicKeyRetrieval=true
 "
 ,
   ".env.example": 
 "HOST=0.0.0.0
 PORT=3000
-DATABASE_URL=mysql://root:root@localhost:3306/demo_app
+DATABASE_URL=mysql://root:root@localhost:3306/demo_app?allowPublicKeyRetrieval=true
 "
 ,
   "README.md": 
@@ -1977,7 +1977,7 @@ Environment variables are validated by \`src/env.schema.ts\` and read through \`
 
 ## Database
 
-The app connects to \`DATABASE_URL\` in \`.env\`, by default \`mysql://root:root@localhost:3306/demo_app\`.
+The app connects to \`DATABASE_URL\` in \`.env\`, by default \`mysql://root:root@localhost:3306/demo_app?allowPublicKeyRetrieval=true\`. \`allowPublicKeyRetrieval=true\` lets mysql2 fetch the server's RSA key, which MySQL asks for on the first login after each start when the connection has no TLS. Keep it for a local server; for any other, connect over TLS and drop it (https://miiajs.com/docs/packages/drizzle#supported-databases).
 
 Start MySQL with a \`demo_app\` database, for example in Docker:
 
@@ -2055,7 +2055,7 @@ export default defineConfig({
     "@miiajs/drizzle": "^0.0.0-test",
     "@miiajs/node-server": "^0.0.0-test",
     "drizzle-orm": "^0.45.4",
-    "mysql2": "^3.24.6",
+    "mysql2": "^3.27.0",
     "zod": "^4.3.6"
   },
   "devDependencies": {

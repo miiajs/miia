@@ -12,7 +12,14 @@ export interface DatabaseGuide {
 
 const FENCE = '```'
 
-const SERVERS = {
+interface Server {
+  label: string
+  docker: (db: string) => string
+  create: (db: string) => string
+  urlNote?: string
+}
+
+const SERVERS: Record<'postgres' | 'mysql', Server> = {
   postgres: {
     label: 'PostgreSQL',
     docker: (db: string) =>
@@ -24,6 +31,8 @@ const SERVERS = {
     docker: (db: string) =>
       `docker run -d --name ${db}-mysql -e MYSQL_ROOT_PASSWORD=root -e MYSQL_DATABASE=${db} -p 3306:3306 mysql:8.4`,
     create: (db: string) => `CREATE DATABASE ${db}`,
+    urlNote:
+      "`allowPublicKeyRetrieval=true` lets mysql2 fetch the server's RSA key, which MySQL asks for on the first login after each start when the connection has no TLS. Keep it for a local server; for any other, connect over TLS and drop it (https://miiajs.com/docs/packages/drizzle#supported-databases).",
   },
 }
 
@@ -61,7 +70,7 @@ export function databaseGuide(ctx: AddonContext, kind: DatabaseKind, url: string
 
   const server = SERVERS[kind]
   const section = [
-    `The app connects to \`DATABASE_URL\` in \`.env\`, by default \`${url}\`.`,
+    `The app connects to \`DATABASE_URL\` in \`.env\`, by default \`${url}\`.${server.urlNote ? ` ${server.urlNote}` : ''}`,
     '',
     `Start ${server.label} with a \`${db}\` database, for example in Docker:`,
     '',

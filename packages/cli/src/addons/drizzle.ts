@@ -18,7 +18,7 @@ const LABELS: Record<Dialect, string> = { postgres: 'PostgreSQL', mysql: 'MySQL'
 
 const URLS: Record<Dialect, (db: string) => string> = {
   postgres: (db) => `postgres://postgres:postgres@localhost:5432/${db}`,
-  mysql: (db) => `mysql://root:root@localhost:3306/${db}`,
+  mysql: (db) => `mysql://root:root@localhost:3306/${db}?allowPublicKeyRetrieval=true`,
   sqlite: () => 'data.db',
 }
 
