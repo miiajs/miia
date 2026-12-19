@@ -139,6 +139,12 @@ const createWidget = probe(
   { method: 'POST', path: '/widgets', body: { name: 'First' } },
   { status: 201, check: withUuid({ name: 'First' }) },
 )
+// The greets after it shows the process survived a rejected service call
+const deleteMissingWidget = probe(
+  'DELETE /widgets/<missing>',
+  { method: 'DELETE', path: '/widgets/00000000-0000-4000-8000-000000000000' },
+  { status: 404 },
+)
 
 // Every schematic that needs no database, then the project must still type-check and pass its tests
 // (the resource test included)
@@ -210,14 +216,26 @@ export const scenarios: Scenario[] = [
     runtime: 'bun',
     pm: 'bun',
     installWith: 'bun',
-    steps: [install(), ...basics('bun'), ...generateAll, ...basics('bun'), start(greets, createWidget)],
+    steps: [
+      install(),
+      ...basics('bun'),
+      ...generateAll,
+      ...basics('bun'),
+      start(greets, createWidget, deleteMissingWidget, greets),
+    ],
   },
   {
     name: 'minimal-node',
     runtime: 'node',
     pm: 'npm',
     installWith: 'npm',
-    steps: [install(), ...basics('node'), ...generateAll, ...basics('node'), start(greets, createWidget)],
+    steps: [
+      install(),
+      ...basics('node'),
+      ...generateAll,
+      ...basics('node'),
+      start(greets, createWidget, deleteMissingWidget, greets),
+    ],
   },
   {
     name: 'minimal-deno',
@@ -231,7 +249,7 @@ export const scenarios: Scenario[] = [
       shell('deno task miia --version'),
       ...generateAll,
       ...basics('deno'),
-      start(greets, createWidget),
+      start(greets, createWidget, deleteMissingWidget, greets),
     ],
   },
   {

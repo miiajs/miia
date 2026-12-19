@@ -1,12 +1,6 @@
 import { defineConfig } from 'drizzle-kit'
 
-// npm run and deno task do not load .env, and drizzle-kit needs DATABASE_URL
-try {
-  process.loadEnvFile()
-} catch {
-  // no .env: DATABASE_URL comes from the environment
-}
-
+// drizzle-kit loads .env itself and keeps a DATABASE_URL already set
 export default defineConfig({
   dialect: 'sqlite',
   schema: './src/db.schema.ts',

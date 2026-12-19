@@ -205,8 +205,8 @@ export class UserProfileController {
   // Without @Status(204) a null result answers 200 with an empty body
   @Delete(':id', { params: UserProfileIdParamsSchema })
   @Status(204)
-  remove(ctx: RequestContext) {
-    this.userProfileService.remove((ctx.params as UserProfileIdParams).id)
+  async remove(ctx: RequestContext) {
+    await this.userProfileService.remove((ctx.params as UserProfileIdParams).id)
     return null
   }
 }
@@ -236,30 +236,30 @@ import type { UpdateUserProfileInput } from './schemas/update-user-profile.schem
 export class UserProfileService {
   private readonly items = new Map<string, UserProfile>()
 
-  create(input: CreateUserProfileInput): UserProfile {
+  async create(input: CreateUserProfileInput): Promise<UserProfile> {
     const item = { id: crypto.randomUUID(), ...input }
     this.items.set(item.id, item)
     return item
   }
 
-  findAll(): UserProfile[] {
+  async findAll(): Promise<UserProfile[]> {
     return [...this.items.values()]
   }
 
-  findOne(id: string): UserProfile {
+  async findOne(id: string): Promise<UserProfile> {
     const item = this.items.get(id)
     if (!item) throw new NotFoundException(\`UserProfile \${id} not found\`)
     return item
   }
 
-  update(id: string, input: UpdateUserProfileInput): UserProfile {
-    const item = { ...this.findOne(id), ...input }
+  async update(id: string, input: UpdateUserProfileInput): Promise<UserProfile> {
+    const item = { ...(await this.findOne(id)), ...input }
     this.items.set(id, item)
     return item
   }
 
-  remove(id: string): void {
-    this.findOne(id)
+  async remove(id: string): Promise<void> {
+    await this.findOne(id)
     this.items.delete(id)
   }
 }
@@ -303,6 +303,7 @@ describe('UserProfileController', () => {
     const app = await createApp()
     try {
       expect((await app.request('GET', \`/user-profile/\${crypto.randomUUID()}\`)).status).toBe(404)
+      expect((await app.request('DELETE', \`/user-profile/\${crypto.randomUUID()}\`)).status).toBe(404)
       expect((await app.request('GET', '/user-profile/999')).status).toBe(422)
       expect((await app.request('POST', '/user-profile', { body: { name: '' } })).status).toBe(422)
     } finally {

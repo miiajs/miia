@@ -35,6 +35,7 @@ describe('__Name__Controller', () => {
     const app = await createApp()
     try {
       expect((await app.request('GET', `/__file__/${crypto.randomUUID()}`)).status).toBe(404)
+      expect((await app.request('DELETE', `/__file__/${crypto.randomUUID()}`)).status).toBe(404)
       expect((await app.request('GET', '/__file__/999')).status).toBe(422)
       expect((await app.request('POST', '/__file__', { body: { name: '' } })).status).toBe(422)
     } finally {

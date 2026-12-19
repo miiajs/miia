@@ -33,8 +33,8 @@ export class __Name__Controller {
   // Without @Status(204) a null result answers 200 with an empty body
   @Delete(':id', { params: __Name__IdParamsSchema })
   @Status(204)
-  remove(ctx: RequestContext) {
-    this.__name__Service.remove((ctx.params as __Name__IdParams).id)
+  async remove(ctx: RequestContext) {
+    await this.__name__Service.remove((ctx.params as __Name__IdParams).id)
     return null
   }
 }
