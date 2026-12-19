@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { Runtime } from './types.js'
 
 export interface SpawnCommand {
@@ -7,6 +8,8 @@ export interface SpawnCommand {
   args: string[]
   /** Defaults: applied only for keys the caller's environment does not set */
   env?: Record<string, string>
+  /** Stops the process cleanly; SIGTERM when absent */
+  stopSignal?: NodeJS.Signals
 }
 
 function envFileArgs(cwd: string, envFile?: string): string[] {
@@ -21,8 +24,16 @@ export function getDevServerCommand(runtime: Runtime, entry: string, cwd: string
   switch (runtime) {
     case 'bun':
       return { command: 'bun', args: [...envArgs, '--watch', entry], env }
-    case 'deno':
-      return { command: 'deno', args: ['run', ...envArgs, '--allow-all', '--sloppy-imports', '--watch', entry], env }
+    case 'deno': {
+      const preload = fileURLToPath(new URL('../dev/deno-preload.js', import.meta.url))
+      return {
+        command: 'deno',
+        args: ['run', ...envArgs, '--allow-all', '--sloppy-imports', `--preload=${preload}`, '--watch', entry],
+        env,
+        // After SIGTERM the app is gone and `deno run --watch` waits for a change
+        stopSignal: 'SIGINT',
+      }
+    }
     case 'node':
       return { command: 'node', args: [...envArgs, '--import', 'tsx', '--watch', entry], env }
   }

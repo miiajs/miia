@@ -1,7 +1,7 @@
 /**
  * Generates projects outside the repo against the packed packages and runs them for real:
- * install, check, tests, build, start and HTTP probes on Bun, Node.js and Deno, and the generated
- * app on workerd.
+ * install, check, tests, build, start with HTTP probes and `dev` stopped by Ctrl+C on Bun, Node.js
+ * and Deno, and the generated app on workerd.
  *
  *   bun run cli:e2e [--only a,b] [--keep]
  *
@@ -74,7 +74,7 @@ async function freePort(): Promise<number> {
 }
 
 async function stopTree(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.pid === undefined) return
+  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return
   const exited = new Promise((resolve) => child.once('exit', resolve))
   const kill = (signal: NodeJS.Signals) => {
     try {
@@ -159,6 +159,8 @@ function stepName(step: Step): string {
       return 'install'
     case 'start':
       return 'start'
+    case 'dev':
+      return 'dev'
     case 'shell':
       return step.command.split(' ').slice(0, 2).join(' ')
     case 'customize':
@@ -182,6 +184,8 @@ async function runStep(scenario: Scenario, step: Step, projectDir: string, log: 
       return exec(`${scenario.installWith} install`, { cwd: projectDir, log })
     case 'start':
       return startAndProbe(scenario, step.probes, projectDir, log)
+    case 'dev':
+      return devAndInterrupt(scenario, step.prints, projectDir, log)
     case 'customize':
       return customizeProject(step, projectDir)
   }
@@ -196,15 +200,10 @@ function customizeProject(step: Extract<Step, { kind: 'customize' }>, projectDir
   writeFileSync(file, `${JSON.stringify(pkg, null, 2)}\n`)
 }
 
-async function startAndProbe(
-  scenario: Scenario,
-  probes: Extract<Step, { kind: 'start' }>['probes'],
-  projectDir: string,
-  log: string,
-): Promise<void> {
+/** Runs the command on a free PORT and waits until GET / answers; `stop()` ends what is left of it and the log. */
+async function launch(command: string, projectDir: string, log: string) {
   const port = await freePort()
   const out = createWriteStream(log, { flags: 'a' })
-  const command = runScriptCommand(scenario.pm, 'start')
   out.write(`$ PORT=${port} ${command}\n`)
   const child = spawn(command, {
     cwd: projectDir,
@@ -216,10 +215,15 @@ async function startAndProbe(
   child.stdout?.pipe(out, { end: false })
   child.stderr?.pipe(out, { end: false })
   const base = `http://127.0.0.1:${port}`
+  const stop = async () => {
+    await stopTree(child)
+    out.end()
+  }
   try {
     const deadline = Date.now() + 30_000
     while (true) {
-      if (child.exitCode !== null) throw new Error(`server exited with ${child.exitCode}`)
+      const ended = child.exitCode ?? child.signalCode
+      if (ended !== null) throw new Error(`server exited with ${ended}`)
       try {
         const res = await fetch(`${base}/`)
         if (res.status === 200) break
@@ -227,14 +231,50 @@ async function startAndProbe(
       if (Date.now() > deadline) throw new Error('server did not answer GET / within 30s')
       await new Promise((resolve) => setTimeout(resolve, 250))
     }
+  } catch (err) {
+    await stop()
+    throw err
+  }
+  return { child, out, base, stop }
+}
+
+async function startAndProbe(
+  scenario: Scenario,
+  probes: Extract<Step, { kind: 'start' }>['probes'],
+  projectDir: string,
+  log: string,
+): Promise<void> {
+  const { out, base, stop } = await launch(runScriptCommand(scenario.pm, 'start'), projectDir, log)
+  try {
     const state: Record<string, unknown> = {}
     for (const probe of probes) {
       await probe.check({ base, state })
       out.write(`probe ok: ${probe.name}\n`)
     }
   } finally {
-    await stopTree(child)
-    out.end()
+    await stop()
+  }
+}
+
+async function devAndInterrupt(scenario: Scenario, prints: string, projectDir: string, log: string): Promise<void> {
+  // `exec`: a shell in the group would die of the SIGINT and hide the exit code
+  const { child, out, stop } = await launch(`exec ${runScriptCommand(scenario.pm, 'dev')}`, projectDir, log)
+  try {
+    let output = ''
+    child.stdout?.on('data', (chunk) => (output += chunk))
+    // 'close', not 'exit': a watcher left behind still holds the output
+    const closed = new Promise<number | NodeJS.Signals | null>((resolve) =>
+      child.once('close', (code, signal) => resolve(code ?? signal)),
+    )
+    out.write('SIGINT\n')
+    process.kill(-(child.pid as number), 'SIGINT')
+    const timeout = new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 5_000))
+    const result = await Promise.race([closed, timeout])
+    if (result === 'timeout') throw new Error('dev is still running 5s after SIGINT')
+    if (result !== 0) throw new Error(`dev exited with ${result} on SIGINT`)
+    if (!output.includes(prints)) throw new Error(`the app was cut before it printed "${prints}"`)
+  } finally {
+    await stop()
   }
 }
 

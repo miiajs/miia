@@ -29,10 +29,17 @@ describe('getDevServerCommand', () => {
       'run',
       '--allow-all',
       '--sloppy-imports',
+      expect.stringMatching(/^--preload=.+[\\/]dev[\\/]deno-preload\.js$/),
       '--watch',
       'src/main.ts',
     ])
     expect(getDevServerCommand('node', 'src/main.ts', root).args).toEqual(['--import', 'tsx', '--watch', 'src/main.ts'])
+  })
+
+  it('stops the Deno watcher with SIGINT, the others with the default SIGTERM', () => {
+    const root = project()
+    expect(getDevServerCommand('deno', 'src/main.ts', root).stopSignal).toBe('SIGINT')
+    expect(getDevServerCommand('node', 'src/main.ts', root).stopSignal).toBeUndefined()
   })
 
   it('passes .env when present and --env-file when given', () => {

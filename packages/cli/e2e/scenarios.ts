@@ -21,6 +21,8 @@ export type Step =
   | { kind: 'install' }
   /** The start script on a free PORT, polled until GET / answers, then the probes */
   | { kind: 'start'; probes: Probe[] }
+  /** The dev script until GET / answers, then Ctrl+C: it must exit with 0 soon and the app must print the line */
+  | { kind: 'dev'; prints: string }
   | { kind: 'shell'; command: string }
   /** Writes files and adds to package.json, before the project is installed */
   | {
@@ -48,6 +50,7 @@ export const run = (script: string): Step => ({ kind: 'run', script })
 export const miia = (...args: string[]): Step => ({ kind: 'miia', args })
 export const install = (): Step => ({ kind: 'install' })
 export const start = (...probes: Probe[]): Step => ({ kind: 'start', probes })
+export const dev = (prints: string): Step => ({ kind: 'dev', prints })
 export const shell = (command: string): Step => ({ kind: 'shell', command })
 export const customize = (change: Omit<Extract<Step, { kind: 'customize' }>, 'kind'>): Step => ({
   kind: 'customize',
@@ -167,6 +170,33 @@ compatibility_flags = ["nodejs_compat"]
   },
   devDependencies: { wrangler: '^4.0.0' },
 })
+
+const SHUTDOWN_LINE = 'slow shutdown done'
+
+// The generated app with a provider that needs a moment to stop; Deno's watcher gives it 500 ms
+const slowShutdown = (runtime: Runtime): Step =>
+  customize({
+    files: {
+      'src/main.ts': `import { Injectable, Miia, Module } from '@miiajs/core'
+${runtime === 'node' ? "import { serve } from '@miiajs/node-server'\n" : ''}import { AppModule } from './app/app.module.js'
+
+@Injectable()
+class SlowShutdown {
+  async onShutdown() {
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    console.log('${SHUTDOWN_LINE}')
+  }
+}
+
+@Module({ imports: [AppModule], providers: [SlowShutdown] })
+class MainModule {}
+
+const app = new Miia().register(MainModule)
+
+await app.listen(Number(process.env.PORT), process.env.HOST${runtime === 'node' ? ', serve' : ''})
+`,
+    },
+  })
 
 const FEATURES = 'jwt-auth,swagger,cors,serve-static,rate-limit,biome'
 const fullProbes = [greets, docs, staticIndex, register, me, preflight]
@@ -369,5 +399,26 @@ export const scenarios: Scenario[] = [
       miia('add', 'swagger', '-y'),
       shell('test -z "$(git status --porcelain)"'),
     ],
+  },
+  {
+    name: 'dev-bun',
+    runtime: 'bun',
+    pm: 'bun',
+    installWith: 'bun',
+    steps: [slowShutdown('bun'), install(), dev(SHUTDOWN_LINE)],
+  },
+  {
+    name: 'dev-node',
+    runtime: 'node',
+    pm: 'npm',
+    installWith: 'npm',
+    steps: [slowShutdown('node'), install(), dev(SHUTDOWN_LINE)],
+  },
+  {
+    name: 'dev-deno',
+    runtime: 'deno',
+    pm: 'deno',
+    installWith: 'npm',
+    steps: [slowShutdown('deno'), install(), dev(SHUTDOWN_LINE)],
   },
 ]

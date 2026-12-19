@@ -3,9 +3,9 @@ import { constants } from 'node:os'
 export type SignalDecision = 'forward' | 'ignore' | 'kill'
 
 /**
- * First signal: forward (callers send SIGTERM - the child may already have SIGINT from the TTY or the
- * script runner, and core exits on a second identical signal mid-shutdown). A repeat within the window
- * is the duplicate from `bun run` / `npm run` and is ignored. A later one force-kills.
+ * First signal: forward (callers send SIGTERM, `dev` on Deno SIGINT to the watcher; only once - core drops
+ * all its handlers when a shutdown starts, so any second signal kills the app in the middle of it). A repeat
+ * within the window is the duplicate from `bun run` / `npm run` and is ignored. A later one force-kills.
  */
 export function createSignalPolicy(
   opts: { duplicateWindowMs?: number; now?: () => number } = {},

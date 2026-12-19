@@ -16,6 +16,7 @@ export interface DevOptions {
 }
 
 const FORCE_KILL_AFTER_MS = 10_000
+const REPEAT_EVERY_MS = 1000
 
 /**
  * Runs the runtime's own watcher and `tsc --watch` side by side. The watcher owns the lifetime:
@@ -26,6 +27,7 @@ export async function startDev(options: DevOptions): Promise<number> {
   const { runtime, cwd, entry, envFile } = options
 
   const serverCmd = getDevServerCommand(runtime, entry, cwd, envFile)
+  const stopSignal = serverCmd.stopSignal ?? 'SIGTERM'
   // `node --watch` runs the app as its own child: a process group lets SIGKILL reach the app too,
   // instead of leaving it behind with the port
   const group = process.platform !== 'win32'
@@ -62,14 +64,21 @@ export async function startDev(options: DevOptions): Promise<number> {
   let stopping = false
   let serverExited = false
   let forceKillTimer: NodeJS.Timeout | undefined
+  let repeatTimer: NodeJS.Timeout | undefined
 
   const policy = createSignalPolicy()
   const stopListening = onTerminationSignals((signal) => {
     const decision = policy(signal)
     if (decision === 'forward') {
       stopping = true
-      killServer('SIGTERM')
+      // Not the group: `node --watch` forwards the signal, and a second one would cut the app's shutdown
+      server.kill(stopSignal)
       tsc.kill('SIGTERM')
+      // Deno's watcher can miss a SIGINT while the app starts. SIGTERM is never repeated: it would cut a long shutdown
+      if (stopSignal !== 'SIGTERM') {
+        repeatTimer = setInterval(() => server.kill(stopSignal), REPEAT_EVERY_MS)
+        repeatTimer.unref()
+      }
       forceKillTimer = setTimeout(() => {
         killServer('SIGKILL')
         tsc.kill('SIGKILL')
@@ -89,10 +98,10 @@ export async function startDev(options: DevOptions): Promise<number> {
   try {
     const result = await server
     serverExited = true
-    // An app the watcher left behind goes with it
+    // An app the watcher left behind goes with it, and so does a watcher whose wrapper died of the stop signal
     if (group && server.pid !== undefined) {
       try {
-        process.kill(-server.pid, 'SIGTERM')
+        process.kill(-server.pid, result.signal === stopSignal ? stopSignal : 'SIGTERM')
       } catch {
         // nothing left in the group
       }
@@ -106,6 +115,7 @@ export async function startDev(options: DevOptions): Promise<number> {
     return childExitCode(result)
   } finally {
     clearTimeout(forceKillTimer)
+    clearInterval(repeatTimer)
     stopListening()
   }
 }
