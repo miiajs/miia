@@ -1,4 +1,5 @@
 import { HttpException, UnprocessableException } from './exceptions.js'
+import { routeThrew } from './response.js'
 import type { BodyReader, Middleware, RequestContext, RouteOptions } from './types.js'
 
 /** The reader a body schema uses when no package registered one for the handler. */
@@ -15,7 +16,10 @@ export const jsonBodyReader: BodyReader = {
   commit: (ctx, data) => ctx._setBody(data),
 }
 
-/** undefined when the route declares no schema, so it keeps its middleware-free fast path. */
+/**
+ * undefined when the route declares no schema, so it keeps its middleware-free fast path. A failure of its own marks the
+ * route as thrown, one that comes back from next() is not its.
+ */
 export function createValidationMiddleware(schemas: RouteOptions, reader: BodyReader): Middleware | undefined {
   const { params, query, body } = schemas
   if (!params && !query && !body) return undefined
@@ -35,16 +39,26 @@ export function createValidationMiddleware(schemas: RouteOptions, reader: BodyRe
 
   if (!body) {
     return (ctx, next) => {
-      checkUrl(ctx)
+      try {
+        checkUrl(ctx)
+      } catch (error) {
+        routeThrew(ctx.res)
+        throw error
+      }
       return next()
     }
   }
 
   return async (ctx, next) => {
-    checkUrl(ctx)
-    const result = body.safeParse(await reader.read(ctx))
-    if (!result.success) throw new UnprocessableException('Body validation failed', result.error.issues)
-    reader.commit(ctx, result.data)
+    try {
+      checkUrl(ctx)
+      const result = body.safeParse(await reader.read(ctx))
+      if (!result.success) throw new UnprocessableException('Body validation failed', result.error.issues)
+      reader.commit(ctx, result.data)
+    } catch (error) {
+      routeThrew(ctx.res)
+      throw error
+    }
     await next()
   }
 }

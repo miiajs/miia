@@ -42,6 +42,79 @@ export const BODY_HEADERS_TO_STRIP = [
   'transfer-encoding',
 ] as const
 
+/**
+ * What described the bytes of a body that a later `json()` / `text()` / `html()` replaces: their length, coding,
+ * range, validators and digests.
+ * @internal
+ */
+export const STALE_BODY_HEADERS = [
+  'content-length',
+  'content-encoding',
+  'transfer-encoding',
+  'content-range',
+  'etag',
+  'last-modified',
+  'content-md5',
+  'content-digest',
+  'repr-digest',
+  'digest',
+] as const
+
+/**
+ * What described the handler's answer, dropped when an error replaces it after the handler returned.
+ * @internal
+ */
+export const ERROR_BODY_HEADERS = [...STALE_BODY_HEADERS, 'content-type', 'content-disposition'] as const
+
+/**
+ * What can only describe a body the route never sent, dropped when it threw: an error, or a middleware's answer to it.
+ * A 416's Content-Range and a 412's validators describe the resource, so they stay.
+ * @internal
+ */
+export const THROWN_BODY_HEADERS = [
+  'content-length',
+  'content-encoding',
+  'transfer-encoding',
+  'content-disposition',
+  'content-md5',
+  'content-digest',
+  'repr-digest',
+  'digest',
+] as const
+
+/**
+ * 204, 205 and 304: a response with one of these statuses has no body.
+ * @internal
+ */
+export function isNullBodyStatus(status: number): boolean {
+  return status === 204 || status === 205 || status === 304
+}
+
+/**
+ * Who may store an answer, and for how long: the route's permissive values do not pass to an answer that replaces
+ * the route's.
+ * @internal
+ */
+export const CACHE_POLICY_HEADERS: readonly string[] = [
+  'cache-control',
+  'cdn-cache-control',
+  'cloudflare-cdn-cache-control',
+  'vercel-cdn-cache-control',
+  'netlify-cdn-cache-control',
+  'surrogate-control',
+  'expires',
+]
+
+// A bare no-store, no-cache or private: a field-qualified one restricts only the fields it names (RFC 9111)
+const RESTRICTIVE_DIRECTIVE = /(?:^|,)\s*(?:no-store|no-cache|private)\s*(?:,|$)/i
+const QUOTED = /"(?:[^"\\]|\\.)*"/g
+
+/** Kept on a replaced answer: one of those directives outside a quoted string, or an Expires that is no future date. */
+function isRestrictive(name: string, value: string): boolean {
+  if (name === 'expires') return !(Date.parse(value) > Date.now())
+  return RESTRICTIVE_DIRECTIVE.test(value.includes('"') ? value.replace(QUOTED, '""') : value)
+}
+
 export class ResponseBuilder {
   private _status = 200
   private _headers: Headers | null = null
@@ -54,6 +127,21 @@ export class ResponseBuilder {
    * @internal
    */
   _phase: 0 | 1 | 2 = 0
+  /**
+   * Set by core: 0 before the route (its middleware, guards, schemas and handler), 1 while it runs, 2 once it settled
+   * with a result, 3 once it threw.
+   * @internal
+   */
+  _route: 0 | 1 | 2 | 3 = 0
+  /**
+   * Per CACHE_POLICY_HEADERS, the value before the route first wrote it: null for none, undefined when it did not.
+   * @internal
+   */
+  _policyBefore: (string | null | undefined)[] | null = null
+  /** CACHE_POLICY_HEADERS written again after the route settled, one bit each. @internal */
+  _policyLate = 0
+  /** A status changed, or a redirect written, after the handler returned. @internal */
+  _lateStatus = false
   /** @internal */
   _responseClass: ResponseClass
 
@@ -65,8 +153,74 @@ export class ResponseBuilder {
     return (this._headers ??= new Headers())
   }
 
+  private dropStaleHeaders(always = false): void {
+    const headers = this._headers
+    if (headers === null || (!always && isNullBodyStatus(this._status))) return
+    for (const name of STALE_BODY_HEADERS) headers.delete(name)
+  }
+
+  // A late body() or stream() over the old body: its length no longer holds, the rest may still describe it
+  private dropFraming(): void {
+    const headers = this._headers
+    if (headers === null) return
+    headers.delete('content-length')
+    headers.delete('transfer-encoding')
+  }
+
+  // After the route threw: what described the body it never sent
+  private dropThrown(): void {
+    const headers = this._headers
+    if (headers === null) return
+    for (const name of THROWN_BODY_HEADERS) headers.delete(name)
+  }
+
+  private trackPolicy(name: string): void {
+    const length = name.length
+    if (length !== 7 && length !== 13 && length !== 17 && length !== 24 && length !== 25 && length !== 28) return
+    const index = CACHE_POLICY_HEADERS.indexOf(name.toLowerCase())
+    if (index === -1) return
+    if (this._route === 1) {
+      const before = (this._policyBefore ??= [
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ])
+      if (before[index] === undefined) before[index] = this._headers?.get(name) ?? null
+    } else if (this._policyBefore?.[index] !== undefined) {
+      // One the route never wrote needs nothing
+      this._policyLate |= 1 << index
+    }
+  }
+
+  /**
+   * For an answer in place of the route's: a cache-policy value the route wrote goes back to the one before it, unless
+   * it is restrictive or was written again after the route settled. Runs once.
+   * @internal
+   */
+  _restorePolicy(): void {
+    const before = this._policyBefore
+    const headers = this._headers
+    if (before === null || headers === null) return
+    for (let i = 0; i < before.length; i++) {
+      const value = before[i]
+      if (value === undefined || (this._policyLate & (1 << i)) !== 0) continue
+      const name = CACHE_POLICY_HEADERS[i]!
+      const current = headers.get(name)
+      if (current !== null && isRestrictive(name, current)) continue
+      if (value === null) headers.delete(name)
+      else headers.set(name, value)
+    }
+    this._policyBefore = null
+  }
+
   status(code: number): this {
     this._modified = true
+    // The handler's own status set again is no status of the middleware's
+    if (this._phase !== 0 && code !== this._status) this._lateStatus = true
     this._status = code
     return this
   }
@@ -74,14 +228,19 @@ export class ResponseBuilder {
   header(name: string, value: string): this {
     const text = headerValue(name, value)
     this._modified = true
+    if (this._route !== 0) this.trackPolicy(name)
     this.ensureHeaders().set(name, text)
     return this
   }
 
-  // json(), text() and html() cancel a stream they replace; a value that does not serialize leaves it as the body
+  // json(), text() and html() cancel a stream they replace; a value that does not serialize leaves it as the body.
+  // After the handler returned they also drop STALE_BODY_HEADERS, unless the status has no body, and after the route
+  // threw THROWN_BODY_HEADERS (as body(), stream() and redirect() do): set those after them.
   json(data: unknown): this {
     const body = jsonText(data)
     this._modified = true
+    if (this._route === 3) this.dropThrown()
+    if (this._phase !== 0) this.dropStaleHeaders()
     if (this._phase === 1) this._phase = 2
     this.ensureHeaders().set('Content-Type', 'application/json')
     if (this._body !== null) cancelBody(this._body)
@@ -104,6 +263,8 @@ export class ResponseBuilder {
 
   text(data: string): this {
     this._modified = true
+    if (this._route === 3) this.dropThrown()
+    if (this._phase !== 0) this.dropStaleHeaders()
     if (this._phase === 1) this._phase = 2
     this.ensureHeaders().set('Content-Type', 'text/plain; charset=utf-8')
     if (this._body !== null) cancelBody(this._body)
@@ -113,6 +274,8 @@ export class ResponseBuilder {
 
   html(data: string): this {
     this._modified = true
+    if (this._route === 3) this.dropThrown()
+    if (this._phase !== 0) this.dropStaleHeaders()
     if (this._phase === 1) this._phase = 2
     this.ensureHeaders().set('Content-Type', 'text/html; charset=utf-8')
     if (this._body !== null) cancelBody(this._body)
@@ -137,10 +300,17 @@ export class ResponseBuilder {
     return this.cookie(name, '', { ...options, path: options?.path ?? '/', expires: new Date(0), maxAge: 0 })
   }
 
-  // The whole response: a body set before is dropped, a stream cancelled
+  // The whole response: a body set before is dropped, a stream cancelled; after the handler returned, with every header
+  // of the answer it replaces, since a redirect has no body
   redirect(url: string, status = 302): this {
     const location = headerValue('Location', url)
     this._modified = true
+    if (this._route === 3) this.dropThrown()
+    if (this._phase !== 0) {
+      this._lateStatus = true
+      this.dropStaleHeaders(true)
+      this._headers?.delete('content-type')
+    }
     if (this._phase === 1) this._phase = 2
     this._status = status
     const headers = this.ensureHeaders()
@@ -156,6 +326,8 @@ export class ResponseBuilder {
   // Not cancelled here: the new stream may read the one it replaces
   stream(readable: ReadableStream): this {
     this._modified = true
+    if (this._route === 3) this.dropThrown()
+    if (this._phase !== 0) this.dropFraming()
     if (this._phase === 1) this._phase = 2
     this._body = readable
     return this
@@ -163,13 +335,15 @@ export class ResponseBuilder {
 
   /**
    * A binary body as it is. A Blob's type becomes the Content-Type unless one is set. A stream it replaces is
-   * cancelled.
+   * cancelled. After the handler returned, a Content-Length or Transfer-Encoding set before it goes.
    */
   body(data: Uint8Array<ArrayBuffer> | Blob): this {
     if (data instanceof Blob && data.type !== '' && !this._headers?.has('content-type')) {
       this.ensureHeaders().set('Content-Type', headerValue('Content-Type', data.type))
     }
     this._modified = true
+    if (this._route === 3) this.dropThrown()
+    if (this._phase !== 0) this.dropFraming()
     if (this._phase === 1) this._phase = 2
     if (this._body !== null) cancelBody(this._body)
     this._body = data
@@ -191,6 +365,15 @@ export class ResponseBuilder {
   getHeader(name: string): string | null {
     return this._headers?.get(name) ?? null
   }
+}
+
+/**
+ * A guard or a schema of the route failed: marked as a failing handler is, so a route middleware that answers the error
+ * is treated as a global one would be.
+ * @internal
+ */
+export function routeThrew(res: ResponseBuilder): void {
+  if (res._route === 1) res._route = 3
 }
 
 /**

@@ -1,5 +1,6 @@
 import type { CanActivate, Middleware, RequestContext } from './types.js'
 import { ForbiddenException } from './exceptions.js'
+import { routeThrew } from './response.js'
 
 /** A composed middleware chain: always a promise, a synchronous throw included. */
 export type Pipeline = (ctx: RequestContext, next: () => Promise<void>) => Promise<void>
@@ -27,16 +28,34 @@ export function compose(middlewares: Middleware[]): Pipeline {
 
 // ─── Guard → Middleware conversion (internal) ────────────────────
 
+// Its own failure marks the route as thrown; one that comes back from next() is not the guard's
 export function guardToMiddleware(guard: CanActivate): Middleware {
   return (ctx: RequestContext, next: () => Promise<void>) => {
-    const result = guard.canActivate(ctx)
-    if (result instanceof Promise) {
-      return result.then((allowed) => {
-        if (!allowed) throw new ForbiddenException()
-        return next()
-      })
+    let result: boolean | Promise<boolean>
+    try {
+      result = guard.canActivate(ctx)
+    } catch (error) {
+      routeThrew(ctx.res)
+      throw error
     }
-    if (!result) throw new ForbiddenException()
+    if (result instanceof Promise) {
+      return result.then(
+        (allowed) => {
+          if (!allowed) denied(ctx)
+          return next()
+        },
+        (error) => {
+          routeThrew(ctx.res)
+          throw error
+        },
+      )
+    }
+    if (!result) denied(ctx)
     return next()
   }
+}
+
+function denied(ctx: RequestContext): never {
+  routeThrew(ctx.res)
+  throw new ForbiddenException()
 }

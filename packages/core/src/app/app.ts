@@ -9,7 +9,17 @@ import { CLOSED, Container, REQUEST_CONTEXT, requestContextReplaced, type Shutdo
 import { DiscoveryService } from '../discovery/index.js'
 import { type AddRouteOptions, type GlobalGuardBinding, type MatchResult, Router } from '../router.js'
 import { compose, guardToMiddleware, type Pipeline } from '../middleware.js'
-import { BODY_HEADERS_TO_STRIP, cancelBody, headersOf, headerValue, jsonText, ResponseBuilder } from '../response.js'
+import {
+  BODY_HEADERS_TO_STRIP,
+  cancelBody,
+  ERROR_BODY_HEADERS,
+  headersOf,
+  headerValue,
+  isNullBodyStatus,
+  jsonText,
+  ResponseBuilder,
+  THROWN_BODY_HEADERS,
+} from '../response.js'
 import {
   BadRequestException,
   errorBody,
@@ -557,28 +567,48 @@ export class Miia {
     }
 
     ctx.params = matched.params
+    // The cache policy written from here on is the route's
+    ctx.res._route = 1
 
     const pipeline = matched.compiledPipeline
     if (pipeline === undefined) return matched.handler(ctx)
     let result: unknown
-    // Serialized first: a value that does not serialize leaves the result and the phase as a handler that threw
+    // Serialized first: a value that does not serialize leaves the result and the phase as a handler that threw. A
+    // handler that fails marks the route as thrown at once, so a route middleware that answers it is treated as a
+    // global one would be.
     return pipeline(ctx, () => {
-      const value = matched.handler(ctx)
-      if (value instanceof Promise) {
-        return value.then((v) => {
-          serializeResult(ctx, v, method)
-          result = v
-          ctx.res._phase = 1
-        })
+      let value: unknown
+      try {
+        value = matched.handler(ctx)
+      } catch (error) {
+        ctx.res._route = 3
+        throw error
       }
-      serializeResult(ctx, value, method)
+      if (value instanceof Promise) {
+        return value.then(
+          (v) => {
+            serializeRouteResult(ctx, v, method)
+            result = v
+            ctx.res._phase = 1
+          },
+          (error) => {
+            ctx.res._route = 3
+            throw error
+          },
+        )
+      }
+      serializeRouteResult(ctx, value, method)
       result = value
       ctx.res._phase = 1
       return DONE
     }).then(
-      () => result,
+      () => {
+        if (ctx.res._route === 1) ctx.res._route = 2
+        return result
+      },
       // A middleware threw after the handler returned: a Response it returned is never sent
       (error) => {
+        ctx.res._route = 3
         cancelResult(result)
         throw error
       },
@@ -596,19 +626,35 @@ export class Miia {
       const matched = this.router.match(method, pathname)
       // Rejected, not thrown: the throw would only be caught by compose() again
       if (matched === null) return Promise.reject(notFound(method, pathname))
-      const value = this.runMatched(matched, ctx, method)
+      const res = ctx.res
       // Serialized and marked here unless a route pipeline did already: a write in it may have moved the phase on.
-      // A value that is not a promise came straight from the handler.
-      if (value instanceof Promise) {
-        return value.then((v) => {
-          if (matched.compiledPipeline === undefined) serializeResult(ctx, v, method)
-          result = v
-          if (ctx.res._phase === 0) ctx.res._phase = 1
-        })
+      // A value that is not a promise came straight from the handler. A value that does not serialize is the
+      // route's failure, as a throw is.
+      let value: unknown
+      try {
+        value = this.runMatched(matched, ctx, method)
+        if (!(value instanceof Promise)) serializeResult(ctx, value, method)
+      } catch (error) {
+        if (res._route === 1) res._route = 3
+        throw error
       }
-      serializeResult(ctx, value, method)
+      if (value instanceof Promise) {
+        return value.then(
+          (v) => {
+            if (matched.compiledPipeline === undefined) serializeRouteResult(ctx, v, method)
+            result = v
+            if (res._phase === 0) res._phase = 1
+            if (res._route === 1) res._route = 2
+          },
+          (error) => {
+            if (res._route === 1) res._route = 3
+            throw error
+          },
+        )
+      }
       result = value
-      if (ctx.res._phase === 0) ctx.res._phase = 1
+      if (res._phase === 0) res._phase = 1
+      if (res._route === 1) res._route = 2
       return DONE
     })
       .then(() => this.respond(result, ctx, method))
@@ -627,9 +673,13 @@ export class Miia {
    * dropped, and a body set on `ctx.res` too. A returned Response wins over `ctx.res`. A body or a redirect a
    * middleware writes to `ctx.res` after the handler returned wins in turn: the result is dropped whatever it
    * is, a Response with its body cancelled unless `ctx.res` holds it, and the response is built from
-   * `ctx.res`. A returned `ctx.res` is no result: the response is built from it. A result a pipeline
+   * `ctx.res`; a `json()` / `text()` / `html()` among those writes has dropped the headers of the bytes it
+   * replaced. Under a status of 300 or more but 304 that a middleware set after the handler returned, or answered
+   * with after the route threw, the route's cache policy is put back (`_restorePolicy()`). A returned `ctx.res` is no
+   * result: the response is built from it. A result a pipeline
    * serialized as the handler returned it (`serializeResult()`) goes out as that text; one it did not - no
-   * pipeline, or a status without a body that a middleware changed after it - is serialized here.
+   * pipeline, or a status without a body that a middleware changed after it - is serialized here, through
+   * `_jsonText()`, which drops no header of the handler.
    */
   private respond(result: unknown, ctx: Context, method: string): Response {
     const res = ctx.res
@@ -640,6 +690,18 @@ export class Miia {
     if (res._phase === 2) {
       if (result instanceof Response) cancelResponseBody(result, bodyOf(res))
       result = undefined
+    }
+    // An answer in place of a route that threw, or an error or a redirect a middleware sets after the handler: the
+    // route's permission to cache is not its. A 304 carries the policy a 200 would (RFC 9110), a 412 the validators
+    if (res._route === 3) {
+      const status = res.getStatus()
+      if (status !== 304) {
+        res._restorePolicy()
+        if (status !== 412) dropValidators(res)
+      }
+    } else if (res._lateStatus) {
+      const status = res.getStatus()
+      if (status >= 300 && status !== 304) res._restorePolicy()
     }
     let response: Response
     if (result != null && !res._modified && method !== 'HEAD' && !(result instanceof Response)) {
@@ -760,14 +822,28 @@ export class Miia {
     const status = httpError.statusCode
     const body = ctx.req.method === 'HEAD' ? null : JSON.stringify(httpError.toJSON())
 
-    // Preserve middleware-set headers (CORS, X-Request-Id, tracing, Set-Cookie, ...). Edited in place, not
-    // copied: the response is the last use of them, only an onDestroy() reaching ctx.res through
-    // REQUEST_CONTEXT would see the edit.
-    const headers = headersOf(ctx.res)
-    if (headers === null) return new ctx.res._responseClass(body, { status, headers: ERROR_HEADERS })
-    for (const name of BODY_HEADERS_TO_STRIP) headers.delete(name)
+    // Preserve middleware-set headers (CORS, X-Request-Id, tracing, Set-Cookie, ...) and what the route set for the
+    // error (WWW-Authenticate, Retry-After, Allow, a 416's Content-Range). What described a body goes; after the
+    // handler returned, what described its answer too. Once the route ran, its cache policy goes back unless it is
+    // restrictive. Edited in place, not copied: the response is the last use of them, only an onDestroy() reaching
+    // ctx.res through REQUEST_CONTEXT would see the edit.
+    const res = ctx.res
+    const headers = headersOf(res)
+    if (headers === null) return new res._responseClass(body, { status, headers: ERROR_HEADERS })
+    if (res._phase !== 0) {
+      for (const name of ERROR_BODY_HEADERS) headers.delete(name)
+      res._restorePolicy()
+    } else {
+      for (const name of BODY_HEADERS_TO_STRIP) headers.delete(name)
+      if (res._route !== 0) {
+        for (const name of THROWN_BODY_HEADERS) headers.delete(name)
+        // A 412 may carry the current validators; on any other error Last-Modified would lend it heuristic freshness
+        if (status !== 412) dropValidators(res)
+        res._restorePolicy()
+      }
+    }
     headers.set('Content-Type', 'application/json')
-    return new ctx.res._responseClass(body, { status, headers })
+    return new res._responseClass(body, { status, headers })
   }
 }
 
@@ -927,11 +1003,6 @@ function isResponseStatus(code: number): boolean {
   return Number.isInteger(code) && code >= 200 && code <= 599 && !isNullBodyStatus(code)
 }
 
-/** 204, 205 and 304: a response with one of these statuses has no body. */
-function isNullBodyStatus(status: number): boolean {
-  return status === 204 || status === 205 || status === 304
-}
-
 /**
  * The body of a returned Response that is not sent, unless it is `keep`. A Response class with a lazy body (an
  * adapter's `LightResponse`, srvx's `FastResponse`) builds it on first read and can throw there (a `statusText` that is
@@ -958,6 +1029,14 @@ function withoutBody(res: ResponseBuilder): Response {
     if (headers !== null) for (const name of BODY_HEADERS_TO_STRIP) headers.delete(name)
   }
   return new res._responseClass(null, { status: res.getStatus(), headers: headers ?? undefined })
+}
+
+/** The validators of a resource the route did not answer for. */
+function dropValidators(res: ResponseBuilder): void {
+  const headers = headersOf(res)
+  if (headers === null) return
+  headers.delete('etag')
+  headers.delete('last-modified')
 }
 
 /** Whether the handler or a middleware already gave the response a body - `_body` is private to ResponseBuilder. */
@@ -1011,11 +1090,20 @@ function serializeResult(ctx: Context, value: unknown, method: string): void {
   ctx._serialized = jsonText(value)
 }
 
+/** serializeResult() with no route pipeline around the handler: a value that does not serialize is the route's failure. */
+function serializeRouteResult(ctx: Context, value: unknown, method: string): void {
+  try {
+    serializeResult(ctx, value, method)
+  } catch (error) {
+    if (ctx.res._route === 1) ctx.res._route = 3
+    throw error
+  }
+}
+
 /** A returned value goes out as JSON, under the Content-Type the handler set if it set one. */
 function sendJson(res: ResponseBuilder, value: unknown, serialized: string | typeof UNSERIALIZED): void {
   const type = headersOf(res)?.get('content-type') ?? null
-  if (serialized === UNSERIALIZED) res.json(value)
-  else res._jsonText(serialized)
+  res._jsonText(serialized === UNSERIALIZED ? jsonText(value) : serialized)
   if (type !== null) res.header('Content-Type', type)
 }
 
