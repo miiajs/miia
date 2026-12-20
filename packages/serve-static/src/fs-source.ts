@@ -1,6 +1,6 @@
 import { createReadStream, realpathSync } from 'node:fs'
 import type { Stats } from 'node:fs'
-import { readFile, realpath, stat } from 'node:fs/promises'
+import { lstat, readFile, realpath, stat } from 'node:fs/promises'
 import { join, normalize, resolve, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import { isGone } from './source.js'
@@ -59,7 +59,8 @@ export function createFsSource(
     async check(abs) {
       let stats: Stats
       try {
-        stats = await stat(abs)
+        // lstat: a symlink put in place of the cached file goes back through resolve() and its root check
+        stats = await lstat(abs)
       } catch (err) {
         if (isGone(err)) return null
         throw err

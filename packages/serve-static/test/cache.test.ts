@@ -93,6 +93,28 @@ describe('serve-static cache - lookups', () => {
     expect((await get('a.txt')).status).toBe(404)
   })
 
+  it('does not follow a symlink that replaced a cached file', async () => {
+    const outside = mkdtempSync(join(tmpdir(), 'miia-static-outside-'))
+    try {
+      writeFileSync(join(outside, 'secret.txt'), 'secret')
+      writeFileSync(join(root, 'two.txt'), 'two')
+      await mount({ cache: { ttl: Number.POSITIVE_INFINITY } })
+      expect(await (await get('a.txt')).text()).toBe('aaaaaaaaaa')
+      expect(await (await get('b.txt')).text()).toBe('bbbbbbbbbb')
+
+      unlinkSync(join(root, 'a.txt'))
+      symlinkSync(join(outside, 'secret.txt'), join(root, 'a.txt'))
+      expect((await get('a.txt')).status).toBe(404)
+
+      // One that stays inside root is looked up again and served
+      unlinkSync(join(root, 'b.txt'))
+      symlinkSync(join(root, 'two.txt'), join(root, 'b.txt'))
+      expect(await (await get('b.txt')).text()).toBe('two')
+    } finally {
+      rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
   it('serves a new file at once after a 404', async () => {
     await mount()
     expect((await get('new.txt')).status).toBe(404)
