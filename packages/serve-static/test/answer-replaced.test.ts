@@ -147,7 +147,7 @@ function sets(headers: Record<string, string>): Middleware {
 
 /**
  * What each request gets when nothing replaces the answer, and the Cache-Control a replaced answer keeps with nothing
- * in front: the file's `immutable` and the 416's `max-age=0` go, the pages' `no-cache` is restrictive and stays.
+ * in front: the file's `immutable` goes, the pages' `no-cache` and the 416's `max-age=0` are restrictive and stay.
  */
 const REQUESTS: [label: string, path: string, headers: Record<string, string>, status: number, kept: string | null][] =
   [
@@ -156,7 +156,7 @@ const REQUESTS: [label: string, path: string, headers: Record<string, string>, s
     ['gzip', 'app.js', { 'Accept-Encoding': 'gzip' }, 200, null],
     ['the file itself', 'app.js', {}, 200, null],
     ['a range', 'app.js', { Range: 'bytes=0-6', 'Accept-Encoding': 'br' }, 206, null],
-    ['an unsatisfiable range', 'app.js', { Range: 'bytes=999-' }, 416, null],
+    ['an unsatisfiable range', 'app.js', { Range: 'bytes=999-' }, 416, 'max-age=0'],
     ['the fallback page', 'about', { Accept: 'text/html', 'Accept-Encoding': 'br' }, 200, 'no-cache'],
     ['the notFound page', 'missing.js', { 'Accept-Encoding': 'br' }, 404, 'no-cache'],
   ]

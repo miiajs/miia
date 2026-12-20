@@ -106,13 +106,18 @@ export const CACHE_POLICY_HEADERS: readonly string[] = [
 ]
 
 // A bare no-store, no-cache or private: a field-qualified one restricts only the fields it names (RFC 9111)
-const RESTRICTIVE_DIRECTIVE = /(?:^|,)\s*(?:no-store|no-cache|private)\s*(?:,|$)/i
+const BARE_DENY = /(?:^|,)\s*(?:no-store|no-cache|private)\s*(?:,|$)/i
+// A zero freshness lifetime, restrictive only when no lifetime in the same value lets a cache keep or serve it
+const ZERO_LIFETIME = /(?:^|,)\s*(?:max-age|s-maxage)\s*=\s*0+\s*(?:,|$)/i
+const POSITIVE_LIFETIME =
+  /(?:^|,)\s*(?:max-age|s-maxage|stale-while-revalidate|stale-if-error)\s*=\s*0*[1-9]\d*\s*(?:,|$)/i
 const QUOTED = /"(?:[^"\\]|\\.)*"/g
 
-/** Kept on a replaced answer: one of those directives outside a quoted string, or an Expires that is no future date. */
+/** Kept on a replaced answer: one of those outside a quoted string, or an Expires that is no future date. */
 function isRestrictive(name: string, value: string): boolean {
   if (name === 'expires') return !(Date.parse(value) > Date.now())
-  return RESTRICTIVE_DIRECTIVE.test(value.includes('"') ? value.replace(QUOTED, '""') : value)
+  const unquoted = value.includes('"') ? value.replace(QUOTED, '""') : value
+  return BARE_DENY.test(unquoted) || (ZERO_LIFETIME.test(unquoted) && !POSITIVE_LIFETIME.test(unquoted))
 }
 
 export class ResponseBuilder {
@@ -197,8 +202,9 @@ export class ResponseBuilder {
   }
 
   /**
-   * For an answer in place of the route's: a cache-policy value the route wrote goes back to the one before it, unless
-   * it is restrictive or was written again after the route settled. Runs once.
+   * For an answer in place of the route's: a permissive cache-policy value the route wrote goes, and the one before
+   * the route comes back only when it is restrictive, so the answer is never more cacheable than the route said; a
+   * restrictive value and one written again after the route settled stay. Runs once.
    * @internal
    */
   _restorePolicy(): void {
@@ -211,8 +217,8 @@ export class ResponseBuilder {
       const name = CACHE_POLICY_HEADERS[i]!
       const current = headers.get(name)
       if (current !== null && isRestrictive(name, current)) continue
-      if (value === null) headers.delete(name)
-      else headers.set(name, value)
+      if (value !== null && isRestrictive(name, value)) headers.set(name, value)
+      else headers.delete(name)
     }
     this._policyBefore = null
   }

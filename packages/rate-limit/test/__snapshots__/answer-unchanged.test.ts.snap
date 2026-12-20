@@ -1,0 +1,67 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`rate-limit answers the rules leave as they were the guard's 429 1`] = `
+{
+  "body": "{"statusCode":429,"error":"Too Many Requests","message":"Too Many Requests","details":{"retryAfter":60}}",
+  "headers": [
+    [
+      "content-type",
+      "application/json",
+    ],
+    [
+      "ratelimit-limit",
+      "1",
+    ],
+    [
+      "ratelimit-policy",
+      "1;w=60",
+    ],
+    [
+      "ratelimit-remaining",
+      "0",
+    ],
+    [
+      "ratelimit-reset",
+      "<seconds>",
+    ],
+    [
+      "retry-after",
+      "<seconds>",
+    ],
+  ],
+  "status": 429,
+}
+`;
+
+exports[`rate-limit answers the rules leave as they were the perimeter middleware's 429 1`] = `
+{
+  "body": "{"statusCode":429,"error":"Too Many Requests","message":"Too Many Requests","details":{"retryAfter":60}}",
+  "headers": [
+    [
+      "content-type",
+      "application/json",
+    ],
+    [
+      "ratelimit-limit",
+      "1",
+    ],
+    [
+      "ratelimit-policy",
+      "1;w=60",
+    ],
+    [
+      "ratelimit-remaining",
+      "0",
+    ],
+    [
+      "ratelimit-reset",
+      "<seconds>",
+    ],
+    [
+      "retry-after",
+      "<seconds>",
+    ],
+  ],
+  "status": 429,
+}
+`;

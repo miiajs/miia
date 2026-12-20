@@ -1,0 +1,439 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`answers the rules leave as they were a plain JSON route, no middleware 1`] = `
+{
+  "body": "{"a":1}",
+  "headers": [
+    [
+      "content-type",
+      "application/json",
+    ],
+  ],
+  "status": 200,
+}
+`;
+
+exports[`answers the rules leave as they were the handler's own headers, ETag and Cache-Control, no middleware 1`] = `
+{
+  "body": "{"a":1}",
+  "headers": [
+    [
+      "cache-control",
+      "public, max-age=600",
+    ],
+    [
+      "content-type",
+      "application/json",
+    ],
+    [
+      "etag",
+      ""v1"",
+    ],
+    [
+      "x-custom",
+      "c",
+    ],
+  ],
+  "status": 200,
+}
+`;
+
+exports[`answers the rules leave as they were cookies and deleteCookie on success, no middleware 1`] = `
+{
+  "body": "{"ok":true}",
+  "headers": [
+    [
+      "content-type",
+      "application/json",
+    ],
+    [
+      "set-cookie",
+      "sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax",
+    ],
+    [
+      "set-cookie",
+      "old=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0",
+    ],
+  ],
+  "status": 200,
+}
+`;
+
+exports[`answers the rules leave as they were 204, 304 and HEAD on success, no middleware 1`] = `
+{
+  "body": "",
+  "headers": [
+    [
+      "cache-control",
+      "no-cache",
+    ],
+  ],
+  "status": 204,
+}
+`;
+
+exports[`answers the rules leave as they were 204, 304 and HEAD on success, no middleware 2`] = `
+{
+  "body": "",
+  "headers": [
+    [
+      "cache-control",
+      "public, max-age=60",
+    ],
+    [
+      "etag",
+      ""v1"",
+    ],
+  ],
+  "status": 304,
+}
+`;
+
+exports[`answers the rules leave as they were 204, 304 and HEAD on success, no middleware 3`] = `
+{
+  "body": "",
+  "headers": [
+    [
+      "content-type",
+      "application/json",
+    ],
+    [
+      "etag",
+      ""v1"",
+    ],
+  ],
+  "status": 200,
+}
+`;
+
+exports[`answers the rules leave as they were a returned Response and a returned ctx.res, no middleware 1`] = `
+{
+  "body": "raw",
+  "headers": [
+    [
+      "content-type",
+      "text/plain",
+    ],
+    [
+      "etag",
+      ""raw"",
+    ],
+  ],
+  "status": 201,
+}
+`;
+
+exports[`answers the rules leave as they were a returned Response and a returned ctx.res, no middleware 2`] = `
+{
+  "body": "built",
+  "headers": [
+    [
+      "cache-control",
+      "private",
+    ],
+    [
+      "content-type",
+      "text/plain; charset=utf-8",
+    ],
+  ],
+  "status": 202,
+}
+`;
+
+exports[`answers the rules leave as they were a plain JSON route, a global middleware 1`] = `
+{
+  "body": "{"a":1}",
+  "headers": [
+    [
+      "content-type",
+      "application/json",
+    ],
+  ],
+  "status": 200,
+}
+`;
+
+exports[`answers the rules leave as they were the handler's own headers, ETag and Cache-Control, a global middleware 1`] = `
+{
+  "body": "{"a":1}",
+  "headers": [
+    [
+      "cache-control",
+      "public, max-age=600",
+    ],
+    [
+      "content-type",
+      "application/json",
+    ],
+    [
+      "etag",
+      ""v1"",
+    ],
+    [
+      "x-custom",
+      "c",
+    ],
+  ],
+  "status": 200,
+}
+`;
+
+exports[`answers the rules leave as they were cookies and deleteCookie on success, a global middleware 1`] = `
+{
+  "body": "{"ok":true}",
+  "headers": [
+    [
+      "content-type",
+      "application/json",
+    ],
+    [
+      "set-cookie",
+      "sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax",
+    ],
+    [
+      "set-cookie",
+      "old=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0",
+    ],
+  ],
+  "status": 200,
+}
+`;
+
+exports[`answers the rules leave as they were 204, 304 and HEAD on success, a global middleware 1`] = `
+{
+  "body": "",
+  "headers": [
+    [
+      "cache-control",
+      "no-cache",
+    ],
+  ],
+  "status": 204,
+}
+`;
+
+exports[`answers the rules leave as they were 204, 304 and HEAD on success, a global middleware 2`] = `
+{
+  "body": "",
+  "headers": [
+    [
+      "cache-control",
+      "public, max-age=60",
+    ],
+    [
+      "etag",
+      ""v1"",
+    ],
+  ],
+  "status": 304,
+}
+`;
+
+exports[`answers the rules leave as they were 204, 304 and HEAD on success, a global middleware 3`] = `
+{
+  "body": "",
+  "headers": [
+    [
+      "content-type",
+      "application/json",
+    ],
+    [
+      "etag",
+      ""v1"",
+    ],
+  ],
+  "status": 200,
+}
+`;
+
+exports[`answers the rules leave as they were a returned Response and a returned ctx.res, a global middleware 1`] = `
+{
+  "body": "raw",
+  "headers": [
+    [
+      "content-type",
+      "text/plain",
+    ],
+    [
+      "etag",
+      ""raw"",
+    ],
+  ],
+  "status": 201,
+}
+`;
+
+exports[`answers the rules leave as they were a returned Response and a returned ctx.res, a global middleware 2`] = `
+{
+  "body": "built",
+  "headers": [
+    [
+      "cache-control",
+      "private",
+    ],
+    [
+      "content-type",
+      "text/plain; charset=utf-8",
+    ],
+  ],
+  "status": 202,
+}
+`;
+
+exports[`answers the rules leave as they were cors(): a simple request and a preflight 1`] = `
+{
+  "body": "{"a":1}",
+  "headers": [
+    [
+      "access-control-allow-credentials",
+      "true",
+    ],
+    [
+      "access-control-allow-origin",
+      "http://o.test",
+    ],
+    [
+      "access-control-expose-headers",
+      "X-Id",
+    ],
+    [
+      "content-type",
+      "application/json",
+    ],
+    [
+      "vary",
+      "Origin",
+    ],
+  ],
+  "status": 200,
+}
+`;
+
+exports[`answers the rules leave as they were cors(): a simple request and a preflight 2`] = `
+{
+  "body": "",
+  "headers": [
+    [
+      "access-control-allow-credentials",
+      "true",
+    ],
+    [
+      "access-control-allow-headers",
+      "Content-Type, Authorization",
+    ],
+    [
+      "access-control-allow-methods",
+      "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+    ],
+    [
+      "access-control-allow-origin",
+      "http://o.test",
+    ],
+    [
+      "access-control-expose-headers",
+      "X-Id",
+    ],
+    [
+      "access-control-max-age",
+      "86400",
+    ],
+    [
+      "vary",
+      "Origin",
+    ],
+  ],
+  "status": 204,
+}
+`;
+
+exports[`answers the rules leave as they were an error before the route a global middleware that throws before next() 1`] = `
+{
+  "body": "{"statusCode":503,"error":"Service Unavailable","message":"down"}",
+  "headers": [
+    [
+      "cache-control",
+      "public, max-age=60",
+    ],
+    [
+      "content-type",
+      "application/json",
+    ],
+    [
+      "x-id",
+      "1",
+    ],
+  ],
+  "status": 503,
+}
+`;
+
+exports[`answers the rules leave as they were an error before the route an unmatched route, with and without a global middleware 1`] = `
+{
+  "body": "{"statusCode":404,"error":"Not Found","message":"Cannot GET /missing"}",
+  "headers": [
+    [
+      "content-type",
+      "application/json",
+    ],
+  ],
+  "status": 404,
+}
+`;
+
+exports[`answers the rules leave as they were an error before the route an unmatched route, with and without a global middleware 2`] = `
+{
+  "body": "{"statusCode":404,"error":"Not Found","message":"Cannot GET /missing"}",
+  "headers": [
+    [
+      "cache-control",
+      "public, max-age=60",
+    ],
+    [
+      "content-disposition",
+      "attachment",
+    ],
+    [
+      "content-type",
+      "application/json",
+    ],
+    [
+      "etag",
+      ""g"",
+    ],
+    [
+      "set-cookie",
+      "sid=abc; Path=/",
+    ],
+  ],
+  "status": 404,
+}
+`;
+
+exports[`answers the rules leave as they were an error before the route a 413 by declared length 1`] = `
+{
+  "body": "{"statusCode":413,"error":"Payload Too Large","message":"Request body of 9 bytes exceeds the 4 byte limit"}",
+  "headers": [
+    [
+      "cache-control",
+      "public, max-age=60",
+    ],
+    [
+      "content-disposition",
+      "attachment",
+    ],
+    [
+      "content-type",
+      "application/json",
+    ],
+    [
+      "etag",
+      ""g"",
+    ],
+    [
+      "set-cookie",
+      "sid=abc; Path=/",
+    ],
+  ],
+  "status": 413,
+}
+`;

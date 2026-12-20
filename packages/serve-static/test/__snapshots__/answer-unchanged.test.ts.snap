@@ -1,0 +1,495 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`serve-static answers the rules leave as they were 200, no middleware 1`] = `
+{
+  "body": "console.log("identity")",
+  "headers": [
+    [
+      "accept-ranges",
+      "bytes",
+    ],
+    [
+      "cache-control",
+      "public, max-age=3600",
+    ],
+    [
+      "content-length",
+      "23",
+    ],
+    [
+      "content-type",
+      "text/javascript; charset=utf-8",
+    ],
+    [
+      "etag",
+      "W/"17-16f5e66e800"",
+    ],
+    [
+      "last-modified",
+      "Wed, 01 Jan 2020 00:00:00 GMT",
+    ],
+  ],
+  "status": 200,
+}
+`;
+
+exports[`serve-static answers the rules leave as they were 200, cors() and a session cookie in front 1`] = `
+{
+  "body": "console.log("identity")",
+  "headers": [
+    [
+      "accept-ranges",
+      "bytes",
+    ],
+    [
+      "access-control-allow-credentials",
+      "true",
+    ],
+    [
+      "access-control-allow-origin",
+      "http://o.test",
+    ],
+    [
+      "cache-control",
+      "public, max-age=3600",
+    ],
+    [
+      "content-length",
+      "23",
+    ],
+    [
+      "content-type",
+      "text/javascript; charset=utf-8",
+    ],
+    [
+      "etag",
+      "W/"17-16f5e66e800"",
+    ],
+    [
+      "last-modified",
+      "Wed, 01 Jan 2020 00:00:00 GMT",
+    ],
+    [
+      "vary",
+      "Origin",
+    ],
+    [
+      "set-cookie",
+      "sid=abc; Path=/; HttpOnly",
+    ],
+  ],
+  "status": 200,
+}
+`;
+
+exports[`serve-static answers the rules leave as they were 206, no middleware 1`] = `
+{
+  "body": "console",
+  "headers": [
+    [
+      "accept-ranges",
+      "bytes",
+    ],
+    [
+      "cache-control",
+      "public, max-age=3600",
+    ],
+    [
+      "content-length",
+      "7",
+    ],
+    [
+      "content-range",
+      "bytes 0-6/23",
+    ],
+    [
+      "content-type",
+      "text/javascript; charset=utf-8",
+    ],
+    [
+      "etag",
+      "W/"17-16f5e66e800"",
+    ],
+    [
+      "last-modified",
+      "Wed, 01 Jan 2020 00:00:00 GMT",
+    ],
+  ],
+  "status": 206,
+}
+`;
+
+exports[`serve-static answers the rules leave as they were 206, cors() and a session cookie in front 1`] = `
+{
+  "body": "console",
+  "headers": [
+    [
+      "accept-ranges",
+      "bytes",
+    ],
+    [
+      "access-control-allow-credentials",
+      "true",
+    ],
+    [
+      "access-control-allow-origin",
+      "http://o.test",
+    ],
+    [
+      "cache-control",
+      "public, max-age=3600",
+    ],
+    [
+      "content-length",
+      "7",
+    ],
+    [
+      "content-range",
+      "bytes 0-6/23",
+    ],
+    [
+      "content-type",
+      "text/javascript; charset=utf-8",
+    ],
+    [
+      "etag",
+      "W/"17-16f5e66e800"",
+    ],
+    [
+      "last-modified",
+      "Wed, 01 Jan 2020 00:00:00 GMT",
+    ],
+    [
+      "vary",
+      "Origin",
+    ],
+    [
+      "set-cookie",
+      "sid=abc; Path=/; HttpOnly",
+    ],
+  ],
+  "status": 206,
+}
+`;
+
+exports[`serve-static answers the rules leave as they were 304, no middleware 1`] = `
+{
+  "body": "",
+  "headers": [
+    [
+      "cache-control",
+      "public, max-age=3600",
+    ],
+    [
+      "etag",
+      "W/"17-16f5e66e800"",
+    ],
+    [
+      "last-modified",
+      "Wed, 01 Jan 2020 00:00:00 GMT",
+    ],
+  ],
+  "status": 304,
+}
+`;
+
+exports[`serve-static answers the rules leave as they were 304, cors() and a session cookie in front 1`] = `
+{
+  "body": "",
+  "headers": [
+    [
+      "access-control-allow-credentials",
+      "true",
+    ],
+    [
+      "access-control-allow-origin",
+      "http://o.test",
+    ],
+    [
+      "cache-control",
+      "public, max-age=3600",
+    ],
+    [
+      "etag",
+      "W/"17-16f5e66e800"",
+    ],
+    [
+      "last-modified",
+      "Wed, 01 Jan 2020 00:00:00 GMT",
+    ],
+    [
+      "vary",
+      "Origin",
+    ],
+    [
+      "set-cookie",
+      "sid=abc; Path=/; HttpOnly",
+    ],
+  ],
+  "status": 304,
+}
+`;
+
+exports[`serve-static answers the rules leave as they were 416, no middleware 1`] = `
+{
+  "body": "",
+  "headers": [
+    [
+      "accept-ranges",
+      "bytes",
+    ],
+    [
+      "cache-control",
+      "max-age=0",
+    ],
+    [
+      "content-range",
+      "bytes */23",
+    ],
+    [
+      "content-type",
+      "text/javascript; charset=utf-8",
+    ],
+    [
+      "etag",
+      "W/"17-16f5e66e800"",
+    ],
+    [
+      "last-modified",
+      "Wed, 01 Jan 2020 00:00:00 GMT",
+    ],
+  ],
+  "status": 416,
+}
+`;
+
+exports[`serve-static answers the rules leave as they were 416, cors() and a session cookie in front 1`] = `
+{
+  "body": "",
+  "headers": [
+    [
+      "accept-ranges",
+      "bytes",
+    ],
+    [
+      "access-control-allow-credentials",
+      "true",
+    ],
+    [
+      "access-control-allow-origin",
+      "http://o.test",
+    ],
+    [
+      "cache-control",
+      "max-age=0",
+    ],
+    [
+      "content-range",
+      "bytes */23",
+    ],
+    [
+      "content-type",
+      "text/javascript; charset=utf-8",
+    ],
+    [
+      "etag",
+      "W/"17-16f5e66e800"",
+    ],
+    [
+      "last-modified",
+      "Wed, 01 Jan 2020 00:00:00 GMT",
+    ],
+    [
+      "vary",
+      "Origin",
+    ],
+    [
+      "set-cookie",
+      "sid=abc; Path=/; HttpOnly",
+    ],
+  ],
+  "status": 416,
+}
+`;
+
+exports[`serve-static answers the rules leave as they were the trailing-slash redirect, no middleware 1`] = `
+{
+  "body": "",
+  "headers": [
+    [
+      "cache-control",
+      "max-age=0",
+    ],
+    [
+      "location",
+      "/s/docs/",
+    ],
+  ],
+  "status": 301,
+}
+`;
+
+exports[`serve-static answers the rules leave as they were the trailing-slash redirect, cors() and a session cookie in front 1`] = `
+{
+  "body": "",
+  "headers": [
+    [
+      "access-control-allow-credentials",
+      "true",
+    ],
+    [
+      "access-control-allow-origin",
+      "http://o.test",
+    ],
+    [
+      "cache-control",
+      "max-age=0",
+    ],
+    [
+      "location",
+      "/s/docs/",
+    ],
+    [
+      "vary",
+      "Origin",
+    ],
+    [
+      "set-cookie",
+      "sid=abc; Path=/; HttpOnly",
+    ],
+  ],
+  "status": 301,
+}
+`;
+
+exports[`serve-static answers the rules leave as they were the fallback page, no middleware 1`] = `
+{
+  "body": "<title>home</title>",
+  "headers": [
+    [
+      "cache-control",
+      "no-cache",
+    ],
+    [
+      "content-length",
+      "19",
+    ],
+    [
+      "content-type",
+      "text/html; charset=utf-8",
+    ],
+    [
+      "etag",
+      "W/"13-16f5e66e800"",
+    ],
+    [
+      "last-modified",
+      "Wed, 01 Jan 2020 00:00:00 GMT",
+    ],
+  ],
+  "status": 200,
+}
+`;
+
+exports[`serve-static answers the rules leave as they were the fallback page, cors() and a session cookie in front 1`] = `
+{
+  "body": "<title>home</title>",
+  "headers": [
+    [
+      "access-control-allow-credentials",
+      "true",
+    ],
+    [
+      "access-control-allow-origin",
+      "http://o.test",
+    ],
+    [
+      "cache-control",
+      "no-cache",
+    ],
+    [
+      "content-length",
+      "19",
+    ],
+    [
+      "content-type",
+      "text/html; charset=utf-8",
+    ],
+    [
+      "etag",
+      "W/"13-16f5e66e800"",
+    ],
+    [
+      "last-modified",
+      "Wed, 01 Jan 2020 00:00:00 GMT",
+    ],
+    [
+      "vary",
+      "Origin",
+    ],
+    [
+      "set-cookie",
+      "sid=abc; Path=/; HttpOnly",
+    ],
+  ],
+  "status": 200,
+}
+`;
+
+exports[`serve-static answers the rules leave as they were the notFound page, no middleware 1`] = `
+{
+  "body": "<title>missing</title>",
+  "headers": [
+    [
+      "cache-control",
+      "no-cache",
+    ],
+    [
+      "content-length",
+      "22",
+    ],
+    [
+      "content-type",
+      "text/html; charset=utf-8",
+    ],
+  ],
+  "status": 404,
+}
+`;
+
+exports[`serve-static answers the rules leave as they were the notFound page, cors() and a session cookie in front 1`] = `
+{
+  "body": "<title>missing</title>",
+  "headers": [
+    [
+      "access-control-allow-credentials",
+      "true",
+    ],
+    [
+      "access-control-allow-origin",
+      "http://o.test",
+    ],
+    [
+      "cache-control",
+      "no-cache",
+    ],
+    [
+      "content-length",
+      "22",
+    ],
+    [
+      "content-type",
+      "text/html; charset=utf-8",
+    ],
+    [
+      "vary",
+      "Origin",
+    ],
+    [
+      "set-cookie",
+      "sid=abc; Path=/; HttpOnly",
+    ],
+  ],
+  "status": 404,
+}
+`;

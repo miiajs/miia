@@ -22,8 +22,8 @@ import {
 // A handler's answer that does not go out - an error or a late json() / text() / html() takes its place after the
 // handler returned - must not lend it the headers that described its bytes: a stale Content-Length or
 // Content-Encoding on a keep-alive connection is a framing desync, a stale Cache-Control / ETag poisons caches.
-// The cache policy the route wrote (route middleware, guards and handler) goes back to what it was before the route,
-// unless it is restrictive or was written after the handler returned.
+// A permissive cache policy the route wrote (route middleware, guards and handler) goes, the value from before the
+// route comes back only when it is restrictive; a restrictive value and one written after the route stay.
 
 const STALE = [
   'content-length',
@@ -2570,6 +2570,183 @@ describe('the smaller rules', () => {
       ])
       expect([name, (await get(restrictive, '/f')).headers.get(name)]).toEqual([name, 'private, max-age=0'])
       await restrictive.destroy()
+    }
+  })
+})
+
+describe('the value from before the route comes back only when it is restrictive', () => {
+  // [label, before the route (null: none), what the route writes, what the replaced answer carries]
+  const TABLE: [label: string, before: string | null, route: string, carried: string | null][] = [
+    [
+      'a zero max-age over a global permissive one',
+      'public, max-age=3600',
+      'max-age=0, must-revalidate',
+      'max-age=0, must-revalidate',
+    ],
+    // A zero lifetime next to a positive one lets some cache keep the answer: not restrictive
+    ['a zero s-maxage next to a positive max-age', 'public, max-age=3600', 'public, s-maxage=0, max-age=60', null],
+    ['a permissive one over a global permissive one', 'public, max-age=3600', 'public, max-age=31536000', null],
+    ['a permissive one over a global no-store', 'no-store', 'public, max-age=31536000', 'no-store'],
+    ['a permissive one with none before', null, 'public, max-age=600', null],
+    ['over max-age=0 next to a positive s-maxage', 'max-age=0, s-maxage=3600', 'public, max-age=60', null],
+    ['over s-maxage=0 next to a positive max-age', 's-maxage=0, max-age=3600', 'max-age=60', null],
+    ['a zero max-age next to a positive s-maxage', null, 'max-age=0, s-maxage=600', null],
+    ['a zero max-age next to stale-while-revalidate', null, 'max-age=0, stale-while-revalidate=60', null],
+    ['a zero max-age next to stale-if-error', null, 'max-age=0, stale-if-error=86400', null],
+    ['over a bare max-age=0', 'max-age=0', 'public, max-age=31536000', 'max-age=0'],
+    ['over both lifetimes 0', 'max-age=0, s-maxage=0', 'public, max-age=31536000', 'max-age=0, s-maxage=0'],
+    [
+      'over a bare no-store next to a positive s-maxage',
+      'no-store, s-maxage=600',
+      'public, max-age=31536000',
+      'no-store, s-maxage=600',
+    ],
+  ]
+
+  type Path =
+    | 'thrown, no pipeline'
+    | 'thrown, route pipeline'
+    | 'thrown, global pipeline'
+    | 'thrown, global and route pipeline'
+    | 'an error after the handler'
+    | "a catcher's 503 after a throw"
+    | "a catcher's 200 after a throw"
+    | 'a late status(503) after the handler'
+    | 'a late status(503).json() after the handler'
+  const PATHS: Path[] = [
+    'thrown, no pipeline',
+    'thrown, route pipeline',
+    'thrown, global pipeline',
+    'thrown, global and route pipeline',
+    'an error after the handler',
+    "a catcher's 503 after a throw",
+    "a catcher's 200 after a throw",
+    'a late status(503) after the handler',
+    'a late status(503).json() after the handler',
+  ]
+
+  /** The route writes `name: value`, then the path replaces its answer; `before` is set by a global middleware. */
+  async function replaced(
+    path: Path,
+    before: Record<string, string> | null,
+    name: string,
+    value: string,
+  ): Promise<Response> {
+    const throwing = path.startsWith('thrown') || path.includes('after a throw')
+    const handler = (ctx: RequestContext) => {
+      ctx.res.header(name, value)
+      if (throwing) throw new NotFoundException()
+      ctx.res.body(new TextEncoder().encode('ok'))
+    }
+    const catcher = (status: number): Middleware => {
+      return async (ctx, next) => {
+        try {
+          await next()
+        } catch {
+          ctx.res.status(status).json({ caught: true })
+        }
+      }
+    }
+    const late: Record<string, Middleware> = {
+      'an error after the handler': throwsAfterNext(() => new Error('boom')),
+      "a catcher's 503 after a throw": catcher(503),
+      "a catcher's 200 after a throw": catcher(200),
+      'a late status(503) after the handler': async (ctx, next) => {
+        await next()
+        ctx.res.status(503)
+      },
+      'a late status(503).json() after the handler': async (ctx, next) => {
+        await next()
+        ctx.res.status(503).json({ down: true })
+      },
+    }
+    const globals: Middleware[] = []
+    if (before !== null) globals.push(sets(before))
+    if (path === 'thrown, global pipeline' || path === 'thrown, global and route pipeline') globals.push(sets({}))
+    if (late[path] !== undefined) globals.push(late[path]!)
+    const app = new Miia({ logger: false })
+    if (globals.length > 0) app.use(...globals)
+    const routed = path === 'thrown, route pipeline' || path === 'thrown, global and route pipeline'
+    app.addRoute('GET', '/f', handler, routed ? { middlewares: [sets({})] } : {})
+    await app.init()
+    const res = await get(app, '/f')
+    await app.destroy()
+    return res
+  }
+
+  for (const path of PATHS) {
+    // No middleware before the route without a global pipeline
+    const rows =
+      path === 'thrown, no pipeline' || path === 'thrown, route pipeline' ? TABLE.filter(([, b]) => b === null) : TABLE
+    it(`${path}: the table`, async () => {
+      for (const [label, before, route, carried] of rows) {
+        const res = await replaced(path, before === null ? null : { 'Cache-Control': before }, 'Cache-Control', route)
+        expect([label, res.headers.get('cache-control')]).toEqual([label, carried])
+      }
+    })
+  }
+
+  it('a zero freshness lifetime is restrictive in any case and spacing; a fraction or a number is not', async () => {
+    const restrictive = ['MAX-AGE = 0', 'max-age=00', 's-maxage=0', 'public, S-MAXAGE=0', 'max-age=0 , public']
+    const permissive = [
+      'max-age=0.5',
+      'max-age=10',
+      'max-age=01',
+      'stale-while-revalidate=0, max-age=60',
+      'x-max-age=0',
+      'max-age=0, s-maxage=3600',
+      'S-MAXAGE = 0, MAX-AGE = 3600',
+      'max-age=0, stale-while-revalidate=60',
+      'max-age=00, stale-if-error=86400',
+    ]
+    for (const value of restrictive) {
+      const res = await replaced('thrown, global pipeline', null, 'Cache-Control', value)
+      expect([value, res.headers.get('cache-control')]).toEqual([value, value])
+      // As the value from before the route, it comes back
+      const back = await replaced(
+        'thrown, global pipeline',
+        { 'Cache-Control': value },
+        'Cache-Control',
+        'public, max-age=60',
+      )
+      expect([value, back.headers.get('cache-control')]).toEqual([value, value])
+    }
+    for (const value of permissive) {
+      const res = await replaced('thrown, global pipeline', null, 'Cache-Control', value)
+      expect([value, res.headers.get('cache-control')]).toEqual([value, null])
+      const back = await replaced(
+        'thrown, global pipeline',
+        { 'Cache-Control': value },
+        'Cache-Control',
+        'public, max-age=60',
+      )
+      expect([value, back.headers.get('cache-control')]).toEqual([value, null])
+    }
+  })
+
+  it('Expires and the CDN headers: a future earlier value does not come back, a past one does', async () => {
+    const cases: [name: string, future: string, past: string, route: string][] = [
+      ['Expires', 'Fri, 01 Jan 2100 00:00:00 GMT', 'Thu, 01 Jan 1970 00:00:00 GMT', 'Wed, 01 Jan 2099 00:00:00 GMT'],
+      ['CDN-Cache-Control', 'public, max-age=3600', 'no-store', 'max-age=86400'],
+      // A zero lifetime next to a positive one is as permissive as the positive one
+      ['CDN-Cache-Control', 'max-age=0, stale-if-error=86400', 'max-age=0', 'max-age=86400'],
+      ['Vercel-CDN-Cache-Control', 's-maxage=0, max-age=3600', 'max-age=0, s-maxage=0', 'max-age=86400'],
+      ['Cloudflare-CDN-Cache-Control', 'public, max-age=3600', 'max-age=0', 'max-age=86400'],
+      ['Vercel-CDN-Cache-Control', 'public, max-age=3600', 'private', 'max-age=86400'],
+      ['Netlify-CDN-Cache-Control', 'public, max-age=3600', 'no-cache', 'max-age=86400'],
+      ['Surrogate-Control', 'max-age=3600', 'no-store', 'max-age=86400'],
+    ]
+    for (const path of [
+      "a catcher's 503 after a throw",
+      'thrown, global pipeline',
+      'an error after the handler',
+    ] as const) {
+      for (const [name, future, past, route] of cases) {
+        const permissiveBefore = await replaced(path, { [name]: future }, name, route)
+        expect([path, name, permissiveBefore.headers.get(name)]).toEqual([path, name, null])
+        const restrictiveBefore = await replaced(path, { [name]: past }, name, route)
+        expect([path, name, restrictiveBefore.headers.get(name)]).toEqual([path, name, past])
+      }
     }
   })
 })
