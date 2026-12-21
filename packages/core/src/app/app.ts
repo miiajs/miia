@@ -63,10 +63,21 @@ export interface MiiaOptions {
    * - `true` (default) - `['SIGTERM', 'SIGINT', 'SIGHUP']`, SIGHUP skipped on Windows
    * - `false` or `[]` - none; call `destroy()` yourself
    * - `NodeJS.Signals[]` - these signals only
-   * The first of them starts the shutdown, later ones are ignored until the process exits.
+   * The first of them starts the shutdown, later ones are ignored until the process exits. Closing the server waits
+   * at most `shutdownTimeout`.
    * Details: /docs/core-concepts/app-lifecycle
    */
   shutdownHooks?: boolean | NodeJS.Signals[]
+  /**
+   * How long `destroy()` waits for the server to close, in milliseconds: closing waits for the responses still going
+   * out, and an open event stream or a long download holds it. Past the timeout a warning is logged and the shutdown
+   * goes on to `onShutdown()` and `onDestroy()` with those connections open; under the signal handlers
+   * `process.exit()` then closes them. A number above 0, `Infinity` or `false` (wait as long as closing takes).
+   * Details: /docs/core-concepts/app-lifecycle
+   *
+   * @default 5_000
+   */
+  shutdownTimeout?: number | false
   /**
    * Maximum request body size in bytes for non-GET/HEAD requests. Per-route
    * `@BodyLimit()` overrides this (method > class > this option). `false`
@@ -124,6 +135,9 @@ const JSON_RESPONSE_INIT = Object.freeze({
 const ERROR_HEADERS = Object.freeze({ 'content-type': 'application/json' })
 const NOT_FOUND_INIT = Object.freeze({ status: 404, headers: ERROR_HEADERS })
 const DONE = Promise.resolve()
+const DEFAULT_SHUTDOWN_TIMEOUT = 5_000
+// The longest delay setTimeout() keeps: a longer one fires at once
+const MAX_TIMER_DELAY = 2_147_483_647
 const IS_DENO = 'Deno' in globalThis
 // The pipeline did not serialize the result
 const UNSERIALIZED = Symbol('unserialized')
@@ -149,6 +163,8 @@ export class Miia {
   private installedLogger?: { installed: LoggerService; previous: LoggerService }
   private trustProxy: string[] | false
   private shutdownHooksOption: boolean | NodeJS.Signals[]
+  /** How long destroy() waits for the server to close, null for as long as it takes. */
+  private shutdownTimeout: number | null
   private shutdownHandlersRegistered = false
   private shutdownInProgress = false
   /** The shutdown in progress: a concurrent destroy() shares it. */
@@ -160,6 +176,8 @@ export class Miia {
   private registeredShutdownHandlers: Array<{ signal: NodeJS.Signals; listener: NodeJS.SignalsListener }> = []
 
   constructor(options?: MiiaOptions) {
+    // Before the logger goes in: a throw here would leave it installed
+    this.shutdownTimeout = shutdownTimeoutOf(options?.shutdownTimeout)
     if (options?.logger != null) {
       const installed: LoggerService =
         options.logger === false
@@ -434,7 +452,7 @@ export class Miia {
     // Bun's cap goes with its server: app.fetch after this is counted on every route
     this.bunBodyCeiling = undefined
     try {
-      await closeServer?.()
+      if (closeServer !== undefined) await this.closeWithin(closeServer)
     } catch (error) {
       failures.push({ source: 'closeServer()', error })
     }
@@ -454,6 +472,26 @@ export class Miia {
       failures.map((f) => f.error),
       `[Miia] Shutdown finished with ${failures.length} errors`,
     )
+  }
+
+  /**
+   * Closes the server, waiting at most `shutdownTimeout`: past it the shutdown goes on with connections still open. A
+   * close that fails after that is no unhandled rejection, Promise.race() has a handler on it.
+   */
+  private async closeWithin(closeServer: () => void | Promise<void>): Promise<void> {
+    const closing = Promise.resolve(closeServer())
+    const timeout = this.shutdownTimeout
+    if (timeout === null) return closing
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const expired = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(true), timeout)
+    })
+    try {
+      if (!(await Promise.race([closing.then(() => false), expired]))) return
+    } finally {
+      clearTimeout(timer)
+    }
+    this.logger.warn(`The server did not close within ${timeout} ms, shutting down with connections still open`)
   }
 
   private registerShutdownHandlers(): void {
@@ -1118,6 +1156,16 @@ function parseJsonBody(text: string): unknown {
   } catch {
     throw new BadRequestException('Malformed JSON body')
   }
+}
+
+/** The `shutdownTimeout` option in milliseconds, null to wait as long as closing the server takes. */
+function shutdownTimeoutOf(option: unknown): number | null {
+  if (option === undefined) return DEFAULT_SHUTDOWN_TIMEOUT
+  if (option === false) return null
+  if (typeof option !== 'number' || !(option > 0)) {
+    throw new TypeError(`[Miia] shutdownTimeout must be a number above 0, Infinity or false, got ${String(option)}`)
+  }
+  return option > MAX_TIMER_DELAY ? null : option
 }
 
 /** Normalize the `trustProxy` option into a lowercased trusted-header list, or `false`. */
