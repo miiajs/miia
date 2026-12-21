@@ -464,28 +464,34 @@ export function createHandler(
       }
     }
 
-    // Written once the body is in hand
+    // Written once the body is in hand. A header that throws leaves the body off ctx.res: a stream, which holds the file
+    // open, is cancelled here
     const res = ctx.res
-    res.header('Content-Type', entry.contentType)
-    if (page) {
-      defaultCacheControl(res, 'no-cache')
-    } else {
-      // A variant is sent whole: a range is cut from the file itself
-      if (kind === 'file' && variant === null) res.header('Accept-Ranges', 'bytes')
-      if (etagEnabled) res.header('ETag', etag).header('Last-Modified', lastModified)
-      if (entry.variants !== null) varyOnAcceptEncoding(res)
-      if (variant !== null) res.header('Content-Encoding', variant.encoding)
+    try {
+      res.header('Content-Type', entry.contentType)
+      if (page) {
+        defaultCacheControl(res, 'no-cache')
+      } else {
+        // A variant is sent whole: a range is cut from the file itself
+        if (kind === 'file' && variant === null) res.header('Accept-Ranges', 'bytes')
+        if (etagEnabled) res.header('ETag', etag).header('Last-Modified', lastModified)
+        if (entry.variants !== null) varyOnAcceptEncoding(res)
+        if (variant !== null) res.header('Content-Encoding', variant.encoding)
 
-      if (range === 'unsatisfiable') {
-        res.status(416).header('Content-Range', `bytes */${size}`)
-        defaultCacheControl(res, 'max-age=0')
-        return true
+        if (range === 'unsatisfiable') {
+          res.status(416).header('Content-Range', `bytes */${size}`)
+          defaultCacheControl(res, 'max-age=0')
+          return true
+        }
+
+        fileCacheControl(res, entry, kind === 'fallback')
+        if (range) res.header('Content-Range', `bytes ${range.start}-${range.end}/${size}`)
       }
-
-      fileCacheControl(res, entry, kind === 'fallback')
-      if (range) res.header('Content-Range', `bytes ${range.start}-${range.end}/${size}`)
+      res.status(range ? 206 : page ? 404 : 200).header('Content-Length', String(length))
+    } catch (err) {
+      if (body instanceof ReadableStream) body.cancel().catch(() => {})
+      throw err
     }
-    res.status(range ? 206 : page ? 404 : 200).header('Content-Length', String(length))
 
     if (body instanceof ReadableStream) res.stream(body)
     else if (body !== null) res.body(body)
