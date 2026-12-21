@@ -356,11 +356,33 @@ export class ResponseBuilder {
     return this
   }
 
+  /**
+   * The response as it stands: a header, cookie or status written to this builder afterwards does not reach it, as
+   * with the platform `Response`, which copies the headers itself. An adapter's class gets a copy.
+   */
   build(): Response {
+    const headers = this._headers
+    return new this._responseClass(this._body, {
+      status: this._status,
+      headers: headers === null ? undefined : this._responseClass === Response ? headers : new Headers(headers),
+    })
+  }
+
+  /** `build()` without the copy, for core's `respond()`. @internal */
+  _build(): Response {
     return new this._responseClass(this._body, {
       status: this._status,
       headers: this._headers ?? undefined,
     })
+  }
+
+  /**
+   * The headers become a copy of themselves, so a write from here on does not reach a response built from them; the
+   * values read stay the same.
+   * @internal
+   */
+  _detachHeaders(): void {
+    if (this._headers !== null) this._headers = new Headers(this._headers)
   }
 
   getStatus(): number {

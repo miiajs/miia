@@ -722,9 +722,11 @@ export class Miia {
         cancelBody(bodyOf(res))
         response = new res._responseClass(null, { status: res.getStatus(), headers: headersOf(res) ?? undefined })
       } else {
-        response = res.build()
+        response = res._build()
       }
     }
+    // The response may hold the headers of ctx.res as they are: a request-scoped onDestroy() writes to a copy
+    if (ctx._scope instanceof Map) res._detachHeaders()
     ctx._endScope()
     return response
   }
@@ -735,6 +737,7 @@ export class Miia {
     try {
       return this.handleError(error, ctx)
     } finally {
+      if (ctx._scope instanceof Map) ctx.res._detachHeaders()
       ctx._endScope()
     }
   }
@@ -825,8 +828,8 @@ export class Miia {
     // Preserve middleware-set headers (CORS, X-Request-Id, tracing, Set-Cookie, ...) and what the route set for the
     // error (WWW-Authenticate, Retry-After, Allow, a 416's Content-Range). What described a body goes; after the
     // handler returned, what described its answer too. Once the route ran, its cache policy goes back unless it is
-    // restrictive. Edited in place, not copied: the response is the last use of them, only an onDestroy() reaching
-    // ctx.res through REQUEST_CONTEXT would see the edit.
+    // restrictive. Edited in place, not copied: the response is the last use of them, and a request with a request
+    // scope gets a copy before its onDestroy() runs (fail()).
     const res = ctx.res
     const headers = headersOf(res)
     if (headers === null) return new res._responseClass(body, { status, headers: ERROR_HEADERS })
