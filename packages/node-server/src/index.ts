@@ -920,10 +920,12 @@ export function serve(options: ServeOptions): Promise<ServerHandle> {
     setResponseClass,
   } = options
 
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const httpServer = createServer(createListener(handler, port, hostname, bufferThreshold, logger, maxBodySize))
 
+    httpServer.once('error', reject)
     httpServer.listen(port, hostname, () => {
+      httpServer.off('error', reject)
       setResponseClass?.(LightResponse)
       resolve({
         close(): Promise<void> {
