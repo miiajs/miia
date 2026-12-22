@@ -861,7 +861,18 @@ export class Miia {
     }
 
     const status = httpError.statusCode
-    const body = ctx.req.method === 'HEAD' ? null : JSON.stringify(httpError.toJSON())
+    let body: string | null = null
+    if (ctx.req.method !== 'HEAD') {
+      const json = errorJson(httpError)
+      body = json.text
+      if (json.dropped !== null) {
+        const reason = json.dropped instanceof Error ? json.dropped.message : String(json.dropped)
+        this.logger.warn(
+          `The ${status} error response did not serialize, sent without its details: ${reason}`,
+          'RequestHandler',
+        )
+      }
+    }
 
     // Preserve middleware-set headers (CORS, X-Request-Id, tracing, Set-Cookie, ...) and what the route set for the
     // error (WWW-Authenticate, Retry-After, Allow, a 416's Content-Range). What described a body goes; after the
@@ -1034,6 +1045,26 @@ export function denoListenFetch(fetch: FetchHandler, ceiling: number | false): F
  */
 export function assertWritableHeaders(headers: Headers): void {
   for (const [name, value] of headers) headerValue(name, value)
+}
+
+/**
+ * An error's JSON. Tried as it is first (no cost on the usual path); then with bigints as strings, so a schema issue
+ * that holds one (zod's `maximum: 100n`) keeps its details; then without the details (a cycle, a `toJSON()` that throws
+ * or gives nothing), the status and message still going out. `dropped` is null when nothing was left out.
+ */
+function errorJson(error: HttpException): { text: string; dropped: unknown } {
+  try {
+    return { text: jsonText(error.toJSON()), dropped: null }
+  } catch {}
+  let dropped: unknown
+  try {
+    const text = JSON.stringify(error.toJSON(), (_key, value) => (typeof value === 'bigint' ? value.toString() : value))
+    if (text !== undefined) return { text, dropped: null }
+    dropped = new TypeError('Value is not JSON serializable')
+  } catch (err) {
+    dropped = err
+  }
+  return { text: jsonText(errorBody(error.statusCode, error.message)), dropped }
 }
 
 /**
