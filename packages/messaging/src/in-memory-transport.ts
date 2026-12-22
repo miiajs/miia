@@ -15,10 +15,12 @@ import {
 export interface InMemoryTransportOptions {
   retry?: Partial<RetryConfig>
   /**
-   * When true, payload is `structuredClone`d before each handler sees it.
-   * Prevents cross-handler mutation at the cost of one clone per delivery.
-   * Default false (same object identity across handlers - consistent with
-   * Node EventEmitter semantics).
+   * When true, payload is `structuredClone`d when published and again before each handler sees it.
+   * Prevents cross-handler mutation, and a change to the payload after `publish()` does not reach
+   * the handlers, at the cost of one clone per publish plus one per delivery. A payload
+   * `structuredClone` refuses (a function, a symbol) makes `publish()` reject with its
+   * `DataCloneError`, subscribers or not. Default false (same object identity across handlers -
+   * consistent with Node EventEmitter semantics).
    */
   cloneOnPublish?: boolean
   /**
@@ -85,12 +87,15 @@ export class InMemoryTransport implements MessageTransport {
   }
 
   async publish(envelope: MessageEnvelope): Promise<void> {
-    const subs = this.subs.get(envelope.topic)
+    // Cloned when published: publish() refuses what structuredClone refuses, as a broker's serializer would, and a
+    // change to the payload after publish() does not reach the handlers
+    const sent = this.cloneOnPublish ? { ...envelope, payload: structuredClone(envelope.payload) } : envelope
+    const subs = this.subs.get(sent.topic)
     if (!subs || subs.length === 0) return
     // Fire-and-forget: resolve immediately, handlers run in microtask.
     queueMicrotask(() => {
       for (const sub of subs) {
-        this.deliver(sub, envelope)
+        this.deliver(sub, sent)
       }
     })
   }
@@ -145,7 +150,17 @@ export class InMemoryTransport implements MessageTransport {
 
     const promise = this.runDelivery(sub, envelope)
     this.pendingDeliveries.add(promise)
-    promise.finally(() => this.pendingDeliveries.delete(promise))
+    // One chain, so nothing runDelivery() throws (a logger that throws on the final failure) is an unhandled rejection
+    promise
+      .catch((err) => {
+        try {
+          this.logger.error(
+            `Delivery of ${envelope.id} on ${envelope.topic} failed`,
+            err instanceof Error ? err.stack : String(err),
+          )
+        } catch {}
+      })
+      .finally(() => this.pendingDeliveries.delete(promise))
   }
 
   private async runDelivery(sub: LocalSub, envelope: MessageEnvelope): Promise<void> {

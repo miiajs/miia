@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
-import type { LoggerService } from '@miiajs/core'
+import { Logger, type LoggerService } from '@miiajs/core'
+import { TestApp } from '@miiajs/testing'
+import { defineEvent } from '../src/contract.js'
 import { inMemoryTransport, InMemoryTransport } from '../src/in-memory-transport.js'
+import { MessageBus } from '../src/message-bus.js'
+import { idempotencyStoreToken, transportToken } from '../src/tokens.js'
 import type { MessageEnvelope, MessageTransport, HandlerResult } from '../src/types.js'
 
 function envelope(topic: string, payload: unknown = {}): MessageEnvelope {
@@ -386,6 +390,167 @@ describe('InMemoryTransport', () => {
     expect(second).toEqual({ id: 1 })
     expect(second).not.toHaveProperty('mutated')
     await t.onDestroy?.()
+  })
+
+  describe('cloneOnPublish when published', () => {
+    const unhandled: unknown[] = []
+    const record = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+
+    beforeEach(() => {
+      unhandled.length = 0
+      process.on('unhandledRejection', record)
+    })
+
+    afterEach(() => {
+      // The Deno types leave `process.off()` only 'memoryPressure'
+      ;(process as NodeJS.EventEmitter).off('unhandledRejection', record)
+    })
+
+    for (const subscribed of [true, false]) {
+      it(`publish() rejects a payload structuredClone refuses, ${subscribed ? 'with' : 'without'} a subscriber`, async () => {
+        const t = inMemoryTransport({ cloneOnPublish: true })
+        const received: unknown[] = []
+        if (subscribed) {
+          await t.subscribe(
+            'topic',
+            async (e) => {
+              received.push(e.payload)
+              return { status: 'ack' }
+            },
+            {},
+          )
+        }
+
+        await expect(t.publish(envelope('topic', { cb: () => {} }))).rejects.toMatchObject({ name: 'DataCloneError' })
+        await wait(10)
+
+        expect(received).toEqual([])
+        expect(unhandled).toEqual([])
+        await t.onDestroy?.()
+      })
+    }
+
+    it('MessageBus.publish() rejects it too', async () => {
+      const t = inMemoryTransport({ cloneOnPublish: true })
+      await t.subscribe('topic', async () => ({ status: 'ack' }), {})
+      const app = await TestApp.create()
+        .provide(
+          { token: transportToken(), factory: () => t },
+          { token: idempotencyStoreToken(), factory: () => null },
+          { token: MessageBus, factory: () => new MessageBus(t, null, null) },
+        )
+        .compile()
+
+      try {
+        await expect(app.resolve(MessageBus).publish(defineEvent('topic'), { cb: () => {} })).rejects.toMatchObject({
+          name: 'DataCloneError',
+        })
+        await wait(10)
+        expect(unhandled).toEqual([])
+      } finally {
+        await app.close()
+      }
+    })
+
+    it('a change to the payload after publish() reaches neither the handler nor a retry', async () => {
+      const t = inMemoryTransport({ cloneOnPublish: true, retry: { backoffMs: 5, maxAttempts: 2 } })
+      const seen: unknown[] = []
+      await t.subscribe(
+        'topic',
+        async (e) => {
+          seen.push(structuredClone(e.payload))
+          return e.meta.attempt === 1 ? { status: 'nack', error: new Error('again') } : { status: 'ack' }
+        },
+        {},
+      )
+
+      const payload = { id: 1, tags: ['a'] }
+      const published = t.publish(envelope('topic', payload))
+      payload.id = 2
+      payload.tags.push('b')
+      await published
+      await wait(40)
+
+      expect(seen).toEqual([
+        { id: 1, tags: ['a'] },
+        { id: 1, tags: ['a'] },
+      ])
+      await t.onDestroy?.()
+    })
+
+    it('every attempt gets a fresh copy', async () => {
+      const t = inMemoryTransport({ cloneOnPublish: true, retry: { backoffMs: 5, maxAttempts: 3 } })
+      const seen: unknown[] = []
+      await t.subscribe(
+        'topic',
+        async (e) => {
+          const payload = e.payload as { id: number; touched?: number }
+          seen.push({ ...payload })
+          payload.touched = e.meta.attempt
+          return e.meta.attempt < 3 ? { status: 'nack', error: new Error('again') } : { status: 'ack' }
+        },
+        {},
+      )
+
+      await t.publish(envelope('topic', { id: 1 }))
+      await wait(60)
+
+      expect(seen).toEqual([{ id: 1 }, { id: 1 }, { id: 1 }])
+      await t.onDestroy?.()
+    })
+
+    it('without cloneOnPublish the handler gets the published object itself', async () => {
+      const t = inMemoryTransport()
+      let received: unknown
+      await t.subscribe(
+        'topic',
+        async (e) => {
+          received = e.payload
+          return { status: 'ack' }
+        },
+        {},
+      )
+
+      const payload = { id: 1 }
+      await t.publish(envelope('topic', payload))
+      await wait(5)
+
+      expect(received).toBe(payload)
+      await t.onDestroy?.()
+    })
+
+    it('a logger that throws on the final failure is no unhandled rejection', async () => {
+      const t = inMemoryTransport({ retry: { backoffMs: 5, maxAttempts: 1, dlq: false } })
+      let calls = 0
+      await t.subscribe(
+        'topic',
+        async () => {
+          calls++
+          return { status: 'nack', error: new Error('x') }
+        },
+        {},
+      )
+      const previous = Logger.getLogger()
+      Logger.setLogger({
+        log() {},
+        warn() {},
+        error() {
+          throw new Error('logger down')
+        },
+      })
+      try {
+        await t.publish(envelope('topic'))
+        await wait(20)
+      } finally {
+        Logger.setLogger(previous)
+      }
+
+      expect(calls).toBe(1)
+      expect(unhandled).toEqual([])
+      await t.onDestroy?.()
+    })
   })
 
   it('unsubscribe stops further deliveries', async () => {
