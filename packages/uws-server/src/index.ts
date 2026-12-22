@@ -685,6 +685,11 @@ export const serve = async ({
               res.resume()
             }
           },
+          // Cancelled by the app (req.body.cancel(), a reader's cancel(), a parser that gives up): what still arrives
+          // is dropped
+          cancel() {
+            bodyClosed = true
+          },
         },
         new ByteLengthQueuingStrategy({ highWaterMark: bodyHighWaterMark }),
       )
