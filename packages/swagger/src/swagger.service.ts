@@ -38,7 +38,7 @@ export class SwaggerService {
       'GET',
       specPath,
       (ctx) => {
-        ctx.res.text(specJson).header('Content-Type', 'application/json')
+        ctx.res.status(200).text(specJson).header('Content-Type', 'application/json')
       },
       { skipGlobalGuards: true, skipGlobalPrefix: true },
     )
@@ -49,7 +49,7 @@ export class SwaggerService {
         'GET',
         `${uiPath}/swagger-initializer.js`,
         (ctx) => {
-          ctx.res.text(initializer).header('Content-Type', 'application/javascript')
+          ctx.res.status(200).text(initializer).header('Content-Type', 'application/javascript')
         },
         { skipGlobalGuards: true, skipGlobalPrefix: true },
       )

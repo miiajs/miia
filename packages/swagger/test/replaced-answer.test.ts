@@ -83,6 +83,24 @@ describe('SwaggerModule endpoints under a middleware that replaces the answer', 
     await app.close()
   })
 
+  it('a status a middleware set before next() does not go out with the spec or the initializer', async () => {
+    const app = await TestApp.create(AppModule)
+      .use(async (ctx, next) => {
+        ctx.res.status(503)
+        await next()
+      })
+      .compile()
+    const spec = await app.request('GET', '/docs/json')
+    expect(spec.status).toBe(200)
+    expect(spec.headers.get('content-type')).toBe('application/json')
+    expect((await spec.json()).info).toEqual({ title: 'Test API', version: '1.0.0' })
+    const initializer = await app.request('GET', '/docs/swagger-initializer.js')
+    expect(initializer.status).toBe(200)
+    expect(initializer.headers.get('content-type')).toBe('application/javascript')
+    expect(await initializer.text()).toContain('/docs/json')
+    await app.close()
+  })
+
   it('a late status(503).json(): the JSON without the length or validators of the file', async () => {
     const app = await TestApp.create(AppModule)
       .use(async (ctx, next) => {
