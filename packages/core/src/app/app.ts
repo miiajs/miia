@@ -642,6 +642,8 @@ export class Miia {
     }).then(
       () => {
         if (ctx.res._route === 1) ctx.res._route = 2
+        // A route middleware answered the handler's error: the type the route holds is that answer's
+        else ctx.res._typeBefore = undefined
         return result
       },
       // A middleware threw after the handler returned: a Response it returned is never sent

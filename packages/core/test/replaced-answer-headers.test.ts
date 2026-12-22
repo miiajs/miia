@@ -1888,13 +1888,14 @@ describe('an error the route throws itself', () => {
       }
     })
 
-    for (const [name, answer] of [
-      ['text()', (ctx: RequestContext) => ctx.res.status(500).text('x')],
-      ['html()', (ctx: RequestContext) => ctx.res.status(500).html('x')],
-      ['body()', (ctx: RequestContext) => ctx.res.status(500).body(new TextEncoder().encode('x'))],
-      ['stream()', (ctx: RequestContext) => ctx.res.status(500).stream(trackedBody('x').stream)],
-      ['redirect()', (ctx: RequestContext) => ctx.res.redirect('/oops', 303)],
-      ['a bare status()', (ctx: RequestContext) => ctx.res.status(500)],
+    // The Content-Type the answer goes out under; undefined: not checked (no body of its own)
+    for (const [name, answer, type] of [
+      ['text()', (ctx: RequestContext) => ctx.res.status(500).text('x'), 'text/plain; charset=utf-8'],
+      ['html()', (ctx: RequestContext) => ctx.res.status(500).html('x'), 'text/html; charset=utf-8'],
+      ['body()', (ctx: RequestContext) => ctx.res.status(500).body(new TextEncoder().encode('x')), null],
+      ['stream()', (ctx: RequestContext) => ctx.res.status(500).stream(trackedBody('x').stream), null],
+      ['redirect()', (ctx: RequestContext) => ctx.res.redirect('/oops', 303), undefined],
+      ['a bare status()', (ctx: RequestContext) => ctx.res.status(500), undefined],
     ] as const) {
       it(`${name}: the same drops`, async () => {
         const handler = (ctx: RequestContext) => {
@@ -1908,6 +1909,7 @@ describe('an error the route throws itself', () => {
         if (name !== 'a bare status()') {
           expectNoneOf(res, ['content-disposition', 'content-md5', 'content-digest', 'repr-digest', 'digest'])
         }
+        if (type !== undefined) expect(res.headers.get('content-type')).toBe(type)
         await app.destroy()
       })
     }
@@ -2008,6 +2010,180 @@ describe('an error the route throws itself', () => {
       expect(await res.json()).toEqual({ caught: true })
       await app.destroy()
     }
+  })
+})
+
+describe('the Content-Type of a body() or stream() answer to a route that threw', () => {
+  const BYTES = new TextEncoder().encode('oops')
+
+  const catching =
+    (answer: (ctx: RequestContext) => void): Middleware =>
+    async (ctx, next) => {
+      try {
+        await next()
+      } catch {
+        answer(ctx)
+      }
+    }
+
+  const ANSWERS: [label: string, answer: (ctx: RequestContext) => void][] = [
+    ['body()', (ctx) => ctx.res.status(500).body(BYTES)],
+    ['stream()', (ctx) => ctx.res.status(500).stream(trackedBody('oops').stream)],
+  ]
+
+  const ROUTE_TYPES: [label: string, handler: (ctx: RequestContext) => void][] = [
+    [
+      'header()',
+      (ctx) => {
+        ctx.res.header('Content-Type', 'text/html; charset=utf-8')
+        throw new Error('boom')
+      },
+    ],
+    [
+      'html()',
+      (ctx) => {
+        ctx.res.html('<p>page</p>')
+        throw new Error('boom')
+      },
+    ],
+  ]
+
+  for (const [answered, answer] of ANSWERS) {
+    for (const [written, handler] of ROUTE_TYPES) {
+      it(`${answered} after a type the handler wrote with ${written}: none, or the one from before the route`, async () => {
+        for (const where of ['global', 'route'] as const) {
+          const bare = await mount(where, handler, [catching(answer)])
+          const res = await get(bare, '/f')
+          expect([where, res.status, res.headers.get('content-type')]).toEqual([where, 500, null])
+          await bare.destroy()
+
+          const before = await mount(where, handler, [catching(answer)], [sets({ 'Content-Type': 'text/plain' })])
+          const restored = await get(before, '/f')
+          expect([where, restored.headers.get('content-type')]).toEqual([where, 'text/plain'])
+          await before.destroy()
+        }
+      })
+    }
+  }
+
+  it("the catching middleware's own Content-Type stays, set before body() or after it", async () => {
+    const answers: Middleware[] = [
+      catching((ctx) => ctx.res.status(500).header('Content-Type', 'text/plain').body(BYTES)),
+      catching((ctx) => ctx.res.status(500).body(BYTES).header('Content-Type', 'text/plain')),
+      catching((ctx) => ctx.res.status(500).header('Content-Type', 'text/plain').stream(trackedBody('x').stream)),
+    ]
+    for (const answer of answers) {
+      for (const where of ['global', 'route'] as const) {
+        const app = await mount(where, ROUTE_TYPES[0]![1], [answer])
+        const res = await get(app, '/f')
+        expect([where, res.headers.get('content-type')]).toEqual([where, 'text/plain'])
+        await app.destroy()
+      }
+    }
+  })
+
+  it("a Blob's type is the type of the answer when no other is left", async () => {
+    // Bun gives a Blob of a string a charset of its own
+    const blobType = new Blob(['oops'], { type: 'text/plain' }).type
+    const blob = catching((ctx) => ctx.res.status(500).body(new Blob(['oops'], { type: 'text/plain' })))
+    const plain = (ctx: RequestContext) => {
+      throw new Error('boom')
+    }
+    for (const handler of [plain, ROUTE_TYPES[0]![1], ROUTE_TYPES[1]![1]]) {
+      const app = await mount('global', handler, [blob])
+      const res = await get(app, '/f')
+      expect(res.headers.get('content-type')).toBe(blobType)
+      expect(await res.text()).toBe('oops')
+      await app.destroy()
+    }
+    // A type from before the route is set, as for any body(): the Blob's does not replace it
+    const before = await mount('global', ROUTE_TYPES[0]![1], [blob], [sets({ 'Content-Type': 'application/xml' })])
+    const res = await get(before, '/f')
+    expect(res.headers.get('content-type')).toBe('application/xml')
+    await before.destroy()
+  })
+
+  it('json(), text() and html() after the throw set their own type, and a later body() keeps it', async () => {
+    const answer = catching((ctx) => {
+      ctx.res.status(500).json({ caught: true })
+      ctx.res.body(BYTES)
+    })
+    const app = await mount('global', ROUTE_TYPES[1]![1], [answer], [sets({ 'Content-Type': 'text/plain' })])
+    const res = await get(app, '/f')
+    expect(res.headers.get('content-type')).toBe('application/json')
+    await app.destroy()
+  })
+
+  it('a route middleware that answers its own error: the type it set before next() goes, set it again after', async () => {
+    const own =
+      (again: boolean): Middleware =>
+      async (ctx, next) => {
+        ctx.res.header('Content-Type', 'application/problem+json')
+        try {
+          await next()
+        } catch {
+          if (again) ctx.res.header('Content-Type', 'application/problem+json')
+          ctx.res.status(500).body(BYTES)
+        }
+      }
+    const handler = () => {
+      throw new Error('boom')
+    }
+    const gone = await mount('route', handler, [own(false)])
+    expect((await get(gone, '/f')).headers.get('content-type')).toBeNull()
+    await gone.destroy()
+    const again = await mount('route', handler, [own(true)])
+    expect((await get(again, '/f')).headers.get('content-type')).toBe('application/problem+json')
+    await again.destroy()
+  })
+
+  it('a guard that throws after a route middleware set the type: the answer does not carry it', async () => {
+    class Refuse implements CanActivate {
+      canActivate(): boolean {
+        throw new ForbiddenException()
+      }
+    }
+    @Controller('/g')
+    @Use(sets({ 'Content-Type': 'text/html; charset=utf-8' }))
+    class Guarded {
+      @Get()
+      @UseGuard(Refuse)
+      get() {
+        return { reached: true }
+      }
+    }
+    @Module({ controllers: [Guarded] })
+    class GuardedModule {}
+    const app = new Miia({ logger: false })
+      .register(GuardedModule)
+      .use(catching((ctx) => ctx.res.status(403).body(BYTES)))
+    await app.init()
+    const res = await get(app, '/g')
+    expect(res.status).toBe(403)
+    expect(res.headers.get('content-type')).toBeNull()
+    await app.destroy()
+  })
+
+  it('a route middleware that swallows the error answers for the route: a later transform keeps its type', async () => {
+    const handler = (ctx: RequestContext) => {
+      ctx.res.html('<p>page</p>')
+      throw new Error('boom')
+    }
+    const swallow: Middleware = async (_ctx, next) => {
+      try {
+        await next()
+      } catch {}
+    }
+    const transform: Middleware = async (ctx, next) => {
+      await next()
+      ctx.res.body(new TextEncoder().encode('gz'))
+    }
+    const app = await mount('route', handler, [swallow], [transform])
+    const res = await get(app, '/f')
+    expect(res.status).toBe(200)
+    expect(res.headers.get('content-type')).toBe('text/html; charset=utf-8')
+    expect(await res.text()).toBe('gz')
+    await app.destroy()
   })
 })
 

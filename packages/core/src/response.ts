@@ -145,6 +145,14 @@ export class ResponseBuilder {
   _policyBefore: (string | null | undefined)[] | null = null
   /** CACHE_POLICY_HEADERS written again after the route settled, one bit each. @internal */
   _policyLate = 0
+  /**
+   * The Content-Type before the route first wrote it: null for none, undefined when it did not, or once nothing is to
+   * be put back.
+   * @internal
+   */
+  _typeBefore: string | null | undefined = undefined
+  /** A Content-Type written after the route threw. @internal */
+  _typeLate = false
   /** A status changed, or a redirect written, after the handler returned. @internal */
   _lateStatus = false
   /** @internal */
@@ -181,6 +189,10 @@ export class ResponseBuilder {
 
   private trackPolicy(name: string): void {
     const length = name.length
+    if (length === 12) {
+      if (name === 'Content-Type' || name === 'content-type' || name.toLowerCase() === 'content-type') this.noteType()
+      return
+    }
     if (length !== 7 && length !== 13 && length !== 17 && length !== 24 && length !== 25 && length !== 28) return
     const index = CACHE_POLICY_HEADERS.indexOf(name.toLowerCase())
     if (index === -1) return
@@ -199,6 +211,23 @@ export class ResponseBuilder {
       // One the route never wrote needs nothing
       this._policyLate |= 1 << index
     }
+  }
+
+  private noteType(): void {
+    if (this._route === 1) {
+      if (this._typeBefore === undefined) this._typeBefore = this._headers?.get('content-type') ?? null
+    } else if (this._route === 3) this._typeLate = true
+  }
+
+  // A body() or stream() answer to a route that threw: the type the route set described the body it never sent, the
+  // one from before the route comes back; one written after the throw stays. Runs once.
+  private restoreType(): void {
+    const before = this._typeBefore
+    if (before !== undefined && !this._typeLate) {
+      if (before === null) this._headers?.delete('content-type')
+      else this.ensureHeaders().set('Content-Type', before)
+    }
+    this._typeBefore = undefined
   }
 
   /**
@@ -248,6 +277,7 @@ export class ResponseBuilder {
     if (this._route === 3) this.dropThrown()
     if (this._phase !== 0) this.dropStaleHeaders()
     if (this._phase === 1) this._phase = 2
+    if (this._route !== 0) this.noteType()
     this.ensureHeaders().set('Content-Type', 'application/json')
     if (this._body !== null) cancelBody(this._body)
     this._body = body
@@ -272,6 +302,7 @@ export class ResponseBuilder {
     if (this._route === 3) this.dropThrown()
     if (this._phase !== 0) this.dropStaleHeaders()
     if (this._phase === 1) this._phase = 2
+    if (this._route !== 0) this.noteType()
     this.ensureHeaders().set('Content-Type', 'text/plain; charset=utf-8')
     if (this._body !== null) cancelBody(this._body)
     this._body = data
@@ -283,6 +314,7 @@ export class ResponseBuilder {
     if (this._route === 3) this.dropThrown()
     if (this._phase !== 0) this.dropStaleHeaders()
     if (this._phase === 1) this._phase = 2
+    if (this._route !== 0) this.noteType()
     this.ensureHeaders().set('Content-Type', 'text/html; charset=utf-8')
     if (this._body !== null) cancelBody(this._body)
     this._body = data
@@ -332,7 +364,10 @@ export class ResponseBuilder {
   // Not cancelled here: the new stream may read the one it replaces
   stream(readable: ReadableStream): this {
     this._modified = true
-    if (this._route === 3) this.dropThrown()
+    if (this._route === 3) {
+      this.dropThrown()
+      this.restoreType()
+    }
     if (this._phase !== 0) this.dropFraming()
     if (this._phase === 1) this._phase = 2
     this._body = readable
@@ -344,13 +379,18 @@ export class ResponseBuilder {
    * cancelled. After the handler returned, a Content-Length or Transfer-Encoding set before it goes.
    */
   body(data: Uint8Array<ArrayBuffer> | Blob): this {
-    if (data instanceof Blob && data.type !== '' && !this._headers?.has('content-type')) {
-      this.ensureHeaders().set('Content-Type', headerValue('Content-Type', data.type))
-    }
+    const type = data instanceof Blob && data.type !== '' ? headerValue('Content-Type', data.type) : null
     this._modified = true
-    if (this._route === 3) this.dropThrown()
+    if (this._route === 3) {
+      this.dropThrown()
+      this.restoreType()
+    }
     if (this._phase !== 0) this.dropFraming()
     if (this._phase === 1) this._phase = 2
+    if (type !== null && !this._headers?.has('content-type')) {
+      if (this._route !== 0) this.noteType()
+      this.ensureHeaders().set('Content-Type', type)
+    }
     if (this._body !== null) cancelBody(this._body)
     this._body = data
     return this
