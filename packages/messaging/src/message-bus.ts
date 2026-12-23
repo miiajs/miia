@@ -270,16 +270,10 @@ export class MessageBus {
     meta?: Partial<Pick<MessageMeta, 'correlationId' | 'causationId' | 'traceparent' | 'tracestate'>>,
   ): Promise<void> {
     assertEventContract(event, 'publish()')
-    const envelope: MessageEnvelope = {
-      id: randomUUID(),
-      topic: event.topic,
-      payload,
-      meta: {
-        timestamp: Date.now(),
-        attempt: 1,
-        ...meta,
-      },
-    }
+    // A handler may pass on the whole `meta` it received: only the tracing fields of it belong in this message.
+    const own: MessageMeta = { ...meta, timestamp: Date.now(), attempt: 1 }
+    delete own.lastError
+    const envelope: MessageEnvelope = { id: randomUUID(), topic: event.topic, payload, meta: own }
     await this.transport.publish(envelope)
   }
 

@@ -1008,6 +1008,47 @@ describe('MessageBus', () => {
     })
   })
 
+  it('starts a message from attempt 1 when a handler passes on the whole meta of a dead letter', async () => {
+    const Charge = defineEvent('charge')
+    const Refund = defineEvent('refund')
+
+    @Injectable()
+    class Payments {
+      private bus = inject(MessageBus)
+      refunds: MessageMeta[] = []
+      @On(Charge)
+      async charge() {
+        throw new Error('card declined')
+      }
+      @On(dlqEvent(Charge))
+      async compensate(payload: unknown, meta: MessageMeta) {
+        await this.bus.publish(Refund, payload, meta)
+      }
+      @On(Refund)
+      async refund(_payload: unknown, meta: MessageMeta) {
+        this.refunds.push(meta)
+        throw new Error('bank is down')
+      }
+    }
+
+    @Module({ providers: [Payments] })
+    class AppModule {}
+
+    const t = inMemoryTransport({ retry: { backoffMs: 5, maxAttempts: 3 }, drainTimeoutMs: 100 })
+    const app = await TestApp.create(AppModule)
+      .provide(...transportProvider(t))
+      .compile()
+    cleanup.push(() => app.close())
+
+    await app.resolve(MessageBus).publish(Charge, {}, { correlationId: 'abc' })
+    await wait(150)
+
+    const { refunds } = app.resolve(Payments)
+    expect(refunds.map((meta) => meta.attempt)).toEqual([1, 2, 3])
+    expect(refunds.map((meta) => meta.correlationId)).toEqual(['abc', 'abc', 'abc'])
+    expect(refunds.some((meta) => 'lastError' in meta)).toBe(false)
+  })
+
   it('MessageBus can be injected as a dependency of another provider', async () => {
     @Injectable()
     class Publisher {
