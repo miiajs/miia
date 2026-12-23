@@ -167,10 +167,11 @@ Buckets, stacking, headers, stores, `blockDuration`: `packages/rate-limit/CLAUDE
 
 ### Messaging: event contracts
 
-`@miiajs/messaging`: `defineEvent(topic, schema?)` returns a frozen `{ topic, schema }`, the only thing `MessageBus.publish(event, payload, meta?)` and `@On(event, options?)` take (a string throws `TypeError`). `EventPayload<typeof E>` is what the handler gets, `EventInput<typeof E>` what `publish()` takes.
+`@miiajs/messaging`: `defineEvent(topic, schema?)` returns a frozen `{ topic, schema }`, the only thing `MessageBus.publish(event, payload, options?)` and `@On(event, options?)` take (a string throws `TypeError`). `EventPayload<typeof E>` is what the handler gets, `EventInput<typeof E>` what `publish()` takes.
 - **Validated on consume, per handler:** `safeParse()` runs before the handler and before any `@Idempotent` claim. `publish()` runs no schema - types only.
 - **`reject`:** a failure, or a `safeParse()` that throws, returns `HandlerResult` `{ status: 'reject', error }`; both transports dead-letter it at once, no retry. Custom transports must handle `reject`.
 - **JSON-form schemas:** `z.coerce.date()`, not `z.date()`. Schemas must be synchronous.
+- **`publish(..., { ttl })`** (ms) decides delivery: the bus skips an expired message before each run of the handler, on every transport.
 
 `dlqEvent()`, `meta.lastError`, the transports' side: `packages/messaging/CLAUDE.md`.
 

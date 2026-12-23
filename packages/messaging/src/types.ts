@@ -15,6 +15,11 @@ export interface MessageMeta {
   timestamp: number
   /** 1 on first delivery, incremented by the transport on each retry. */
   attempt: number
+  /**
+   * Epoch milliseconds, set by `publish()` from its `ttl`; absent means the message never expires. From then on the bus
+   * acks the message without calling the handler, a dead letter excepted.
+   */
+  expiresAt?: number
   correlationId?: string
   causationId?: string
   /**

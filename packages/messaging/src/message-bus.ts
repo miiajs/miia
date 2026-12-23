@@ -13,6 +13,7 @@ import { assertEventContract, type EventContract, type EventInput } from './cont
 import { IDEMPOTENT, type IdempotentMeta, ON, type OnMeta } from './decorators.js'
 import { deriveGroupName } from './group-name.js'
 import type { IdempotencyStore } from './idempotency.js'
+import { dlqTopic } from './retry.js'
 import { configureCall } from './tokens.js'
 import {
   type DispatchMode,
@@ -37,6 +38,19 @@ interface MessageBusOptions {
   appName?: string | null
   initialPosition?: InitialPosition | null
 }
+
+/** What `MessageBus.publish()` takes besides the event and its payload: tracing fields for `meta`, and `ttl`. */
+export interface PublishOptions
+  extends Partial<Pick<MessageMeta, 'correlationId' | 'causationId' | 'traceparent' | 'tracestate'>> {
+  /**
+   * How long the message is worth handling, in ms from now, greater than 0. Checked before each run of a handler,
+   * retries included: an expired message is acked without the handler and does not go to the DLQ. Default: no limit.
+   */
+  ttl?: number
+}
+
+/** Derived from the writer so the dead-letter check cannot drift from the naming it is checking for. */
+const DLQ_SUFFIX = dlqTopic('')
 
 /** The capability a position needs from the transport, or null when the value is not a valid `InitialPosition`. */
 function initialPositionKind(position: unknown): InitialPositionKind | null {
@@ -272,18 +286,28 @@ export class MessageBus {
   /**
    * Publishes `payload` (typed by the event's schema input, `unknown` without a schema) under the event's topic,
    * filling in `id`, `timestamp` and `attempt`. The schema runs only on the consumer side, before each handler.
+   * `options.ttl` limits how long the message may wait for one.
    */
   async publish<C extends EventContract<any, any>>(
     event: C,
     payload: EventInput<C>,
-    meta?: Partial<Pick<MessageMeta, 'correlationId' | 'causationId' | 'traceparent' | 'tracestate'>>,
+    options?: PublishOptions,
   ): Promise<void> {
     assertEventContract(event, 'publish()')
+    const { ttl, ...fields } = options ?? {}
+    if (ttl !== undefined && !(Number.isFinite(ttl) && ttl > 0)) {
+      throw new TypeError(
+        `[messaging] publish('${event.topic}') takes ttl as a finite number of ms greater than 0, ` +
+          `got ${typeof ttl} ${String(ttl)}`,
+      )
+    }
+    const now = Date.now()
     // A handler may pass on the whole `meta` it received: only the tracing fields of it belong in this message.
-    const own: MessageMeta = { ...meta, timestamp: Date.now(), attempt: 1 }
-    delete own.lastError
-    const envelope: MessageEnvelope = { id: randomUUID(), topic: event.topic, payload, meta: own }
-    await this.transport.publish(envelope)
+    const meta: MessageMeta = { ...fields, timestamp: now, attempt: 1 }
+    delete meta.lastError
+    delete meta.expiresAt
+    if (ttl !== undefined) meta.expiresAt = now + ttl
+    await this.transport.publish({ id: randomUUID(), topic: event.topic, payload, meta })
   }
 
   async onShutdown(): Promise<void> {
@@ -294,6 +318,18 @@ export class MessageBus {
   }
 
   private async dispatch(h: DiscoveredMethod<OnMeta>, envelope: MessageEnvelope): Promise<HandlerResult> {
+    const { topic } = h.metadata
+    const { expiresAt, lastError } = envelope.meta
+    const now = Date.now()
+    // The transports' marker of a dead letter. A record replayed onto the main topic keeps `lastError` and does expire.
+    const deadLetter = lastError !== undefined && topic.endsWith(DLQ_SUFFIX)
+    if (typeof expiresAt === 'number' && expiresAt <= now && !deadLetter) {
+      this.logger.warn(
+        `Handler ${h.ctor.name}.${h.methodName} skipped ${envelope.id} on ${topic}: expired ${now - expiresAt}ms ago`,
+      )
+      return { status: 'ack' }
+    }
+
     // The envelope is shared by every subscriber of the in-memory transport, so the parsed payload stays local.
     let payload = envelope.payload
     const schema = h.metadata.schema

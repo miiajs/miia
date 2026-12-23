@@ -1,5 +1,14 @@
-import { afterEach, describe, expect, it, spyOn } from 'bun:test'
-import { createToken, Injectable, inject, type LoggerService, Module, provider } from '@miiajs/core'
+import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test'
+import {
+  type Constructor,
+  createToken,
+  Injectable,
+  inject,
+  type LoggerService,
+  Module,
+  provider,
+  type ProviderDefinition,
+} from '@miiajs/core'
 import { TestApp } from '@miiajs/testing'
 import { z } from 'zod'
 import { defineEvent, dlqEvent, type EventPayload } from '../src/contract.js'
@@ -9,7 +18,7 @@ import { memoryIdempotencyStore } from '../src/idempotency.js'
 import { inMemoryTransport } from '../src/in-memory-transport.js'
 import { MessagingModule } from '../src/messaging.module.js'
 import { idempotencyStoreToken, messageBus, transportToken } from '../src/tokens.js'
-import type { MessageMeta, MessageTransport } from '../src/types.js'
+import type { MessageEnvelope, MessageMeta, MessageTransport } from '../src/types.js'
 import { stubTransport } from './fixtures/stub-transport.js'
 
 const UserCreated = defineEvent('user.created')
@@ -1073,6 +1082,206 @@ describe('MessageBus', () => {
     expect(refunds.map((meta) => meta.attempt)).toEqual([1, 2, 3])
     expect(refunds.map((meta) => meta.correlationId)).toEqual(['abc', 'abc', 'abc'])
     expect(refunds.some((meta) => 'lastError' in meta)).toBe(false)
+  })
+
+  describe('ttl', () => {
+    const Otp = defineEvent('otp')
+
+    @Injectable()
+    class Sender {
+      received: Array<{ payload: unknown; meta: MessageMeta }> = []
+      @On(Otp)
+      async send(payload: unknown, meta: MessageMeta) {
+        this.received.push({ payload, meta })
+      }
+    }
+
+    @Injectable()
+    class DeadOtps {
+      received: Array<{ payload: unknown; meta: MessageMeta }> = []
+      @On(dlqEvent(Otp))
+      async on(payload: unknown, meta: MessageMeta) {
+        this.received.push({ payload, meta })
+      }
+    }
+
+    function envelope(topic: string, meta: Partial<MessageMeta>): MessageEnvelope {
+      return { id: 'e-1', topic, payload: { code: 'c0de-123' }, meta: { timestamp: Date.now(), attempt: 1, ...meta } }
+    }
+
+    /** `deliver()` hands an envelope straight to the handler's subscription, as a transport would. */
+    async function start(
+      providers: Constructor[],
+      bus: (t: MessageTransport) => ProviderDefinition[] = transportProvider,
+    ) {
+      const t = inMemoryTransport({ retry: { backoffMs: 10, maxAttempts: 3 }, drainTimeoutMs: 100 })
+      const subscribe = spyOn(t, 'subscribe')
+      const publish = spyOn(t, 'publish')
+
+      @Module({ providers })
+      class AppModule {}
+
+      const app = await TestApp.create(AppModule)
+        .provide(...bus(t))
+        .compile()
+      cleanup.push(() => app.close())
+
+      const warn = spyOn((app.resolve(MessageBus) as unknown as { logger: LoggerService }).logger, 'warn')
+      const deliver = (e: MessageEnvelope, topic = e.topic) =>
+        subscribe.mock.calls.find((call) => call[0] === topic)![1](e)
+      return { app, bus: app.resolve(MessageBus), publish, warn, deliver }
+    }
+
+    it('acks an expired message without calling the handler, with a warning that leaves the payload out', async () => {
+      const { app, deliver, warn } = await start([Sender])
+
+      expect(await deliver(envelope('otp', { expiresAt: Date.now() - 5000 }))).toEqual({ status: 'ack' })
+
+      expect(app.resolve(Sender).received).toEqual([])
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(warn.mock.calls[0]?.[0]).toMatch(/^Handler Sender\.send skipped e-1 on otp: expired 5\d{3}ms ago$/)
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('c0de-123')
+    })
+
+    it('delivers a live message with meta.expiresAt, counted from its timestamp', async () => {
+      const { app, bus, warn } = await start([Sender])
+
+      await bus.publish(Otp, { code: 1 }, { ttl: 60_000, correlationId: 'abc' })
+      await wait(20)
+
+      const [message] = app.resolve(Sender).received
+      expect(message?.payload).toEqual({ code: 1 })
+      expect(message?.meta).toEqual({
+        timestamp: expect.any(Number),
+        attempt: 1,
+        correlationId: 'abc',
+        expiresAt: message!.meta.timestamp + 60_000,
+      })
+      expect(Object.keys(message!.meta)).not.toContain('ttl')
+      expect(warn).not.toHaveBeenCalled()
+    })
+
+    it('adds no expiresAt without a ttl', async () => {
+      const { bus, publish } = await start([])
+
+      await bus.publish(Otp, {})
+      await bus.publish(Otp, {}, { ttl: undefined })
+
+      expect(publish.mock.calls.map(([e]) => Object.keys(e.meta))).toEqual([
+        ['timestamp', 'attempt'],
+        ['timestamp', 'attempt'],
+      ])
+    })
+
+    it('stops the retries of a message that expires between two attempts, without a DLQ record', async () => {
+      @Injectable()
+      class Slow {
+        calls = 0
+        @On(Otp)
+        async send(_payload: unknown, meta: MessageMeta) {
+          this.calls++
+          await wait(meta.expiresAt! - Date.now() + 1)
+          throw new Error('provider is down')
+        }
+      }
+      const { app, bus, warn } = await start([Slow, DeadOtps])
+
+      await bus.publish(Otp, {}, { ttl: 30 })
+      // Two retries at 10 + 20ms and the move to the DLQ would land in here.
+      await wait(150)
+
+      expect(app.resolve(Slow).calls).toBe(1)
+      expect(app.resolve(DeadOtps).received).toEqual([])
+      expect(warn).toHaveBeenCalledTimes(1)
+    })
+
+    it('hands a dead letter past its expiresAt to the dlqEvent() handler', async () => {
+      const { app, deliver, warn } = await start([DeadOtps])
+      const expiresAt = Date.now() - 1000
+
+      await deliver(envelope('otp.dlq', { expiresAt, lastError: 'boom' }))
+
+      const { received } = app.resolve(DeadOtps)
+      expect(received).toHaveLength(1)
+      expect(received[0]?.meta).toMatchObject({ expiresAt, lastError: 'boom' })
+      expect(warn).not.toHaveBeenCalled()
+    })
+
+    it('takes neither lastError nor a .dlq topic alone for a dead letter', async () => {
+      const { app, deliver, warn } = await start([Sender, DeadOtps])
+      const expiresAt = Date.now() - 1000
+
+      // Replayed onto the main topic, the second one copied as it was, its own topic still the DLQ's
+      await deliver(envelope('otp', { expiresAt, lastError: 'boom' }))
+      await deliver(envelope('otp.dlq', { expiresAt, lastError: 'boom' }), 'otp')
+      // Published to an ordinary topic that happens to be called otp.dlq
+      await deliver(envelope('otp.dlq', { expiresAt }))
+
+      expect(app.resolve(Sender).received).toEqual([])
+      expect(app.resolve(DeadOtps).received).toEqual([])
+      expect(warn).toHaveBeenCalledTimes(3)
+    })
+
+    it('skips an expired message before the schema and the @Idempotent claim', async () => {
+      const safeParse = mock((data: unknown) => ({ success: true as const, data }))
+      const Checked = defineEvent('checked', { safeParse })
+
+      @Injectable()
+      class H {
+        calls = 0
+        @On(Checked)
+        @Idempotent({ ttl: 60_000 })
+        async on() {
+          this.calls++
+        }
+      }
+      const { app, deliver } = await start([H], busWithIdempotency)
+      const claim = spyOn(app.resolve(idempotencyStoreToken())!, 'claim')
+
+      await deliver(envelope('checked', { expiresAt: Date.now() - 1000 }))
+      expect(safeParse).not.toHaveBeenCalled()
+      expect(claim).not.toHaveBeenCalled()
+
+      await deliver(envelope('checked', { expiresAt: Date.now() + 60_000 }))
+      expect(safeParse).toHaveBeenCalledTimes(1)
+      expect(claim).toHaveBeenCalledTimes(1)
+      expect(app.resolve(H).calls).toBe(1)
+    })
+
+    it('rejects a ttl that is not a finite number above 0 and publishes nothing', async () => {
+      const { bus, publish } = await start([])
+
+      for (const [ttl, got] of [
+        [0, 'number 0'],
+        [-1, 'number -1'],
+        [Number.NaN, 'number NaN'],
+        [Number.POSITIVE_INFINITY, 'number Infinity'],
+        ['5000', 'string 5000'],
+      ]) {
+        const error = await bus.publish(Otp, {}, { ttl: ttl as number }).catch((err) => err)
+        expect(error).toBeInstanceOf(TypeError)
+        expect(error.message).toBe(
+          `[messaging] publish('otp') takes ttl as a finite number of ms greater than 0, got ${got}`,
+        )
+      }
+      expect(publish).not.toHaveBeenCalled()
+    })
+
+    it('does not pass on the lifetime or the timestamp of a message whose whole meta is given as options', async () => {
+      const { bus, publish } = await start([])
+      const hourAgo = Date.now() - 3_600_000
+      const parent: MessageMeta = { timestamp: hourAgo, attempt: 1, correlationId: 'abc', expiresAt: hourAgo + 60_000 }
+
+      const before = Date.now()
+      await bus.publish(Otp, {}, parent)
+      await bus.publish(Otp, {}, { ...parent, ttl: 60_000 })
+
+      const [plain, limited] = publish.mock.calls.map(([e]) => e.meta)
+      expect(plain?.correlationId).toBe('abc')
+      expect(plain?.timestamp).toBeGreaterThanOrEqual(before)
+      expect(Object.keys(plain!)).not.toContain('expiresAt')
+      expect(limited?.expiresAt).toBeGreaterThanOrEqual(before + 60_000)
+    })
   })
 
   it('MessageBus can be injected as a dependency of another provider', async () => {

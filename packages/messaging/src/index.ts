@@ -1,6 +1,7 @@
 // @miiajs/messaging - public API
 
 export { MessageBus } from './message-bus.js'
+export type { PublishOptions } from './message-bus.js'
 
 export { defineEvent, dlqEvent } from './contract.js'
 export type { EventContract, EventInput, EventPayload } from './contract.js'
