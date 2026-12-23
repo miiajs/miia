@@ -1008,6 +1008,32 @@ describe('MessageBus', () => {
     })
   })
 
+  it('subscribes no handler when a later one fails the startup checks', async () => {
+    @Injectable()
+    class First {
+      @On(X)
+      async on() {}
+    }
+    @Injectable()
+    class Second {
+      @On(X)
+      @Idempotent({ ttl: 60_000 })
+      async on() {}
+    }
+
+    @Module({ providers: [First, Second] })
+    class AppModule {}
+
+    const t = inMemoryTransport()
+    const subscribe = spyOn(t, 'subscribe')
+    const promise = TestApp.create(AppModule)
+      .provide(...transportProvider(t))
+      .compile()
+
+    await expect(promise).rejects.toThrow(/Second\.on requires an IdempotencyStore/)
+    expect(subscribe).not.toHaveBeenCalled()
+  })
+
   it('starts a message from attempt 1 when a handler passes on the whole meta of a dead letter', async () => {
     const Charge = defineEvent('charge')
     const Refund = defineEvent('refund')

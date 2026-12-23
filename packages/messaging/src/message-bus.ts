@@ -119,6 +119,9 @@ export class MessageBus {
     const groupPositions = new Map<string, { position: string; handler: string }>()
     // Class -> the instance its handlers were found on: a class provided twice would subscribe twice.
     const handlerInstances = new Map<Constructor, object>()
+    // Run once every handler passed its checks: a subscribed one consumes at once, and with the startup failing its
+    // transport could drop entries that the group of a later handler was still to be created for.
+    const subscribes: Array<() => Promise<Subscription>> = []
 
     for (const h of handlers) {
       const meta = h.metadata
@@ -244,13 +247,19 @@ export class MessageBus {
       }
       if (!first) groupPositions.set(pairKey, { position, handler: `${h.ctor.name}.${h.methodName}` })
 
-      const sub = await this.transport.subscribe(meta.topic, async (envelope) => this.dispatch(h, envelope), {
-        group,
-        concurrency: effectiveConcurrency,
-        mode: effectiveMode,
-        broadcast: meta.broadcast,
-        initialPosition,
-      })
+      subscribes.push(() =>
+        this.transport.subscribe(meta.topic, async (envelope) => this.dispatch(h, envelope), {
+          group,
+          concurrency: effectiveConcurrency,
+          mode: effectiveMode,
+          broadcast: meta.broadcast,
+          initialPosition,
+        }),
+      )
+    }
+
+    for (const subscribe of subscribes) {
+      const sub = await subscribe()
       this.subscriptions.push(sub)
     }
   }
