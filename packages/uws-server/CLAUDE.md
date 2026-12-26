@@ -15,7 +15,7 @@ uws-server's `close()` closes the listen socket, waits for the requests in fligh
 
 ## Early 413
 
-uws-server's early 413 (declared Content-Length over the ceiling) is answered synchronously in the request handler with `Connection: close` and nothing else - no `onData`, so uWS discards the body itself, no close by the adapter (the client closes as told, otherwise uWS's idle timeout, ~10 s), not counted in flight; a client whose request says `Connection: close` (`node:http` with `agent: false`) writing 64 MB can lose it to a reset; a keep-alive `node:http` client, one waiting for `100 Continue` and `fetch` on Node, Bun and Deno get it every time (uWS v20.72.0).
+uws-server's early 413 answers a declared Content-Length over `maxBodySize` before `fetch` is called, unless `fetch` answers it itself: `handsOn`, both limits numbers and `maxBodySize >= fetchBodyLimit`. `app.listen()` passes core's ceiling as both, so under core it is sent only behind a wrapper that lowers `maxBodySize`; a standalone `serve()` sends it always (`fetchBodyLimit` defaults to `false`). It is answered synchronously in the request handler with `Connection: close` and nothing else - no `onData`, so uWS discards the body itself, no close by the adapter (the client closes as told, otherwise uWS's idle timeout, ~10 s), not counted in flight; a client whose request says `Connection: close` (`node:http` with `agent: false`) writing 64 MB can lose it to a reset; a keep-alive `node:http` client, one waiting for `100 Continue` and `fetch` on Node, Bun and Deno get it every time (uWS v20.72.0).
 
 ## Writing the response
 
@@ -25,4 +25,4 @@ A declared `Content-Length` counts only as digits (`/^\d{1,15}$/`), as on node-s
 
 ## Body limit
 
-How core narrows the `_bodyLimit` slot per route, and how this adapter applies it: Body size limits in `packages/core/CLAUDE.md`.
+A request over the cap that goes on to `fetch` never takes the buffer path, which counts nothing, and its `_bodyLimit` slot starts at `maxBodySize`. How core moves the slot per route, and how this adapter applies it: Body size limits in `packages/core/CLAUDE.md`.

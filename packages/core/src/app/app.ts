@@ -1,10 +1,4 @@
-import {
-  applyBodyCeiling,
-  DEFAULT_BODY_LIMIT,
-  hasUncountedBody,
-  isBodyLimitError,
-  limitedRequest,
-} from '../body-limit.js'
+import { DEFAULT_BODY_LIMIT, hasUncountedBody, isBodyLimitError, limitedRequest } from '../body-limit.js'
 import { CLOSED, Container, REQUEST_CONTEXT, requestContextReplaced, type ShutdownFailure } from '../di-container.js'
 import { DiscoveryService } from '../discovery/index.js'
 import { type AddRouteOptions, type GlobalGuardBinding, type MatchResult, Router } from '../router.js'
@@ -81,15 +75,15 @@ export interface MiiaOptions {
   /**
    * Maximum request body size in bytes for non-GET/HEAD requests. Per-route
    * `@BodyLimit()` overrides this (method > class > this option). `false`
-   * disables the default limit and the adapter-level cap.
+   * disables the default limit and the ceiling below.
    *
    * Declared Content-Length is checked in core after route matching against
-   * the per-route limit. A chunked body is counted as it arrives against the
+   * the per-route limit, so the 413 passes the global middleware and has its
+   * headers (CORS). A chunked body is counted as it arrives against the
    * matched route's limit: core hands it to the adapter that owns the stream,
-   * or wraps the body of a runtime's own Request in a counter. Before routing
-   * the ceiling, `max(maxBodySize, all @BodyLimit values)`, is what holds -
-   * enforced natively on Bun (`maxRequestBodySize`), via a counting stream
-   * wrapper on Deno and by the server adapters.
+   * or wraps the body of a runtime's own Request in a counter. A global
+   * middleware that reads the body before routing is held to the ceiling,
+   * `max(maxBodySize, all @BodyLimit values)`, the same way.
    *
    * @default 1_048_576 (1 MiB)
    */
@@ -156,8 +150,6 @@ export class Miia {
   private initPromise?: Promise<void>
   private compiledGlobalPipeline?: Pipeline
   private closeServer?: () => void | Promise<void>
-  /** The `maxRequestBodySize` listen() gave Bun.serve, undefined when it gave none: a route limit as large is Bun's. */
-  private bunBodyCeiling?: number
   private logger: Logger
   /** The global logger this app put in place of `previous`, handed back by destroy(). */
   private installedLogger?: { installed: LoggerService; previous: LoggerService }
@@ -364,8 +356,7 @@ export class Miia {
 
     await this.init()
 
-    // Adapter-level body cap: max(app maxBodySize, all @BodyLimit values).
-    // Routes are all registered by now (init() runs onReady hooks, e.g. swagger).
+    // Routes are all registered by now (init() runs onReady hooks, e.g. swagger)
     const ceiling = this.router.adapterBodyCeiling
 
     try {
@@ -378,6 +369,7 @@ export class Miia {
           fetch,
           logger: this.logger,
           maxBodySize: ceiling,
+          fetchBodyLimit: ceiling,
           setResponseClass: (C) => {
             responseClass = C
           },
@@ -390,10 +382,9 @@ export class Miia {
           fetch: this.fetch,
           port,
           hostname,
-          // When disabled, omit the option - Bun's own default (128MB) applies.
-          ...(ceiling !== false ? { maxRequestBodySize: ceiling } : {}),
+          // Core answers an oversized body: Bun would before any middleware, with an empty 413 or a reset
+          maxRequestBodySize: Number.MAX_SAFE_INTEGER,
         })
-        this.bunBodyCeiling = ceiling === false ? undefined : ceiling
         this.closeServer = () => server.stop()
       } else if ('Deno' in globalThis) {
         const server = globalThis.Deno.serve(
@@ -402,7 +393,7 @@ export class Miia {
             hostname,
             onListen: () => {},
           },
-          denoListenFetch(this.fetch, ceiling),
+          this.fetch,
         )
         this.closeServer = () => server.shutdown()
       } else {
@@ -449,8 +440,6 @@ export class Miia {
     // Taken before the call: a second destroy() must not close the server again.
     const closeServer = this.closeServer
     this.closeServer = undefined
-    // Bun's cap goes with its server: app.fetch after this is counted on every route
-    this.bunBodyCeiling = undefined
     try {
       if (closeServer !== undefined) await this.closeWithin(closeServer)
     } catch (error) {
@@ -599,9 +588,13 @@ export class Miia {
    * of it when anything on the way is async; a 413 is thrown, so the global middleware sees it.
    */
   private runMatched(matched: MatchResult, ctx: Context, method: string): unknown {
-    if (method !== 'GET' && method !== 'HEAD' && matched.bodyLimit !== false) {
-      const tooLarge = this.checkBodyLimit(ctx, matched.bodyLimit)
-      if (tooLarge) throw tooLarge
+    if (method !== 'GET' && method !== 'HEAD') {
+      if (matched.bodyLimit === false) {
+        this.liftBodyLimit(ctx)
+      } else {
+        const tooLarge = this.checkBodyLimit(ctx, matched.bodyLimit)
+        if (tooLarge) throw tooLarge
+      }
     }
 
     ctx.params = matched.params
@@ -661,6 +654,13 @@ export class Miia {
     ctx: Context,
     method: string,
   ): Promise<Response> {
+    if (method !== 'GET' && method !== 'HEAD') {
+      try {
+        this.capBody(ctx)
+      } catch (error) {
+        return Promise.resolve(this.fail(error, ctx))
+      }
+    }
     let result: unknown
     return pipeline(ctx, () => {
       const matched = this.router.match(method, pathname)
@@ -820,7 +820,7 @@ export class Miia {
    * Rejects a body that declares too much, and makes the route's limit hold
    * for one that declares nothing.
    *
-   * Left alone: a body read or locked before routing, a non-`Request` object, a route whose limit Bun.serve holds.
+   * Left alone: a body read before routing, a non-`Request` object.
    */
   private checkBodyLimit(ctx: Context, limit: number): PayloadTooLargeException | null {
     const req = ctx.req
@@ -840,11 +840,35 @@ export class Miia {
           const owned = req as Request & { _bodyLimit: number | null }
           owned._bodyLimit = Math.min(owned._bodyLimit ?? Number.POSITIVE_INFINITY, limit)
         }
-      } else if (limit < (this.bunBodyCeiling ?? Number.POSITIVE_INFINITY) && hasUncountedBody(req)) {
+      } else if (hasUncountedBody(req)) {
         ctx._limitBody(limit)
       }
     }
     return null
+  }
+
+  /** A route without a limit: the ceiling held until it was matched. A lower cap the adapter was given stays. */
+  private liftBodyLimit(ctx: Context): void {
+    const req = ctx.req as Request & { _bodyLimit?: number | null }
+    const ceiling = this.router.adapterBodyCeiling
+    if (ceiling !== false && typeof req._bodyLimit === 'number' && req._bodyLimit >= ceiling) {
+      req._bodyLimit = Number.POSITIVE_INFINITY
+    }
+  }
+
+  /**
+   * Holds a body to the ceiling before the route is known, when a global middleware may read it. One that declares a
+   * length within the ceiling is left as it is, and one with a `_bodyLimit` slot to the adapter that owns it.
+   */
+  private capBody(ctx: Context): void {
+    const ceiling = this.router.adapterBodyCeiling
+    const req = ctx.req
+    if (ceiling === false || '_bodyLimit' in req) return
+    // Read ahead of the wrap, as in checkBodyLimit()
+    const cl = req.headers.get('content-length')
+    const declared = cl === null ? Number.NaN : +cl
+    if (declared >= 0 && declared <= ceiling) return
+    if (hasUncountedBody(req)) ctx._limitBody(ceiling)
   }
 
   private handleError(error: unknown, ctx: Context): Response {
@@ -855,7 +879,7 @@ export class Miia {
     if (error instanceof HttpException && isResponseStatus(error.statusCode)) {
       httpError = error
     } else if (isBodyLimitError(error)) {
-      // An adapter's or Bun's body cap, exceeded mid-stream (chunked bodies)
+      // An adapter's or Bun's body cap, exceeded while the body was read
       httpError = new PayloadTooLargeException(error.message)
     } else {
       this.logger.error('Unhandled error', error instanceof Error ? error.stack : String(error), 'RequestHandler')
@@ -1004,13 +1028,19 @@ class Context implements RequestContext {
 
   /**
    * The body counted against `limit` from here on: `req` becomes a copy whose `_conn` answers for the original, since
-   * Bun's `requestIP()` knows only that one and adapters and TestApp put `_conn` on it. @internal
+   * Bun's `requestIP()` knows only that one and adapters and TestApp put `_conn` on it. Bun hands a request with an
+   * invalid `Host` over with a relative url, which `new Request()` does not take. @internal
    */
   _limitBody(limit: number): void {
     const original = this.req
     const env = this._env
     let conn: ConnInfo | undefined
-    const limited = limitedRequest(original, limit)
+    let limited: Request
+    try {
+      limited = limitedRequest(original, limit)
+    } catch (error) {
+      throw URL.canParse(original.url) ? error : new BadRequestException('Invalid Host header')
+    }
     Object.defineProperty(limited, '_conn', { get: () => (conn ??= resolveConn(original, env)) })
     this.req = limited
   }
@@ -1025,20 +1055,6 @@ class Context implements RequestContext {
     this._scope = CLOSED
     if (scope instanceof Map) this._container.destroyRequestScope(scope, this)
   }
-}
-
-type FetchHandler = (req: Request, info?: unknown) => Response | Promise<Response>
-
-/**
- * The app's fetch as listen() hands it to Deno. Deno.serve has no body size option, so a chunked body (no
- * Content-Length) is capped at `ceiling` by re-wrapping the request with a counting stream, whose `_bodyLimit` core
- * narrows to the matched route's own limit. Deno hands a GET or a HEAD no body, so they go to the app as they are.
- * @internal Exported for tests, not from the package.
- */
-export function denoListenFetch(fetch: FetchHandler, ceiling: number | false): FetchHandler {
-  if (ceiling === false) return fetch
-  return (req, info) =>
-    req.method === 'GET' || req.method === 'HEAD' ? fetch(req, info) : fetch(applyBodyCeiling(req, ceiling), info)
 }
 
 /**

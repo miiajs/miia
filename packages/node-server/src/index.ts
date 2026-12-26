@@ -9,14 +9,15 @@
  *   listens, and it is exported. A string, null or Uint8Array body stays a `[status, body, headers]` tuple written
  *   with `writeHead()` + `end()`, with no Promise when the handler returns synchronously. A Response the app builds
  *   itself goes out through the uncached path. `app.listen(port, serve)` is the only way core gets the class.
- * - A declared Content-Length over `maxBodySize` gets a 413 before the handler runs. A body left unread is drained
- *   once the response is done, so the connection is kept.
+ * - A declared Content-Length over `maxBodySize` gets a 413 before the handler runs, unless the handler limits bodies
+ *   itself (`fetchBodyLimit`), as core does: its 413 has the headers of the global middleware. A body left unread is
+ *   drained once the response is done, so the connection is kept.
  *
- * The `_bodyLimit` slot: a request with a body and no valid Content-Length carries the cap its stream is held to,
- * `maxBodySize` or null for none. @miiajs/core narrows it to the matched route's limit after routing (`Math.min`,
- * never wider), and the stream reads it on every chunk, so bytes that came before the narrowing count. Past it the
- * stream errors with an Error named 'PayloadTooLargeError' (this package does not depend on core), which core
- * answers with a 413.
+ * The `_bodyLimit` slot: a request whose body declares no valid Content-Length, or one over `maxBodySize`, carries the
+ * cap its stream is held to, `maxBodySize` or null for none. After routing @miiajs/core narrows it to the matched
+ * route's limit (`Math.min`), or lifts it to Infinity for a route without one, and the stream reads it on every chunk,
+ * so bytes that came before the narrowing count. Past it the stream errors with an Error named 'PayloadTooLargeError'
+ * (this package does not depend on core), which core answers with a 413.
  */
 
 import { createServer, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from 'node:http'
@@ -161,11 +162,11 @@ const requestProto: Record<string | symbol, any> = {
         } else {
           // Stream path - the request as a web stream, capped at the `_bodyLimit`
           // slot, read on every chunk, when no valid length is declared (chunked
-          // bodies). Single injection point: every consumer
+          // bodies) or one over the cap. Single injection point: every consumer
           // (json/text/arrayBuffer/blob/formData/body/clone) goes through here.
           let stream = incomingBody(this._incoming) as any
           const cl = +(this._incoming.headers['content-length'] ?? -1)
-          if (!(cl >= 0)) stream = limitStream(stream, () => this._bodyLimit)
+          if (!(cl >= 0) || this._bodyLimit !== null) stream = limitStream(stream, () => this._bodyLimit)
           init.body = stream
           ;(init as any).duplex = 'half'
         }
@@ -893,11 +894,17 @@ export interface ServeOptions {
    *  Larger or without Content-Length → a stream of the request. @default 102400 (100KB) */
   bufferThreshold?: number
   /** Max request body size in bytes. A larger declared Content-Length gets an immediate
-   *  413 response (handler never runs); chunked bodies error mid-stream past the cap
-   *  (the body stream rejects with an Error named 'PayloadTooLargeError', which
-   *  @miiajs/core maps to a 413). `false` disables the cap. Miia passes its computed
-   *  ceiling automatically via `app.listen(port, serve)`. @default 1048576 (1MB) */
+   *  413 response (handler never runs) unless `fetchBodyLimit` leaves it to the handler;
+   *  a body read past the cap errors mid-stream (the body stream rejects with an Error
+   *  named 'PayloadTooLargeError', which @miiajs/core maps to a 413). `false` disables
+   *  the cap. Miia passes its computed ceiling automatically via `app.listen(port, serve)`.
+   *  @default 1048576 (1MB) */
   maxBodySize?: number | false
+  /** The limit `fetch` holds a body to by itself, answering a larger declared Content-Length
+   *  with its own 413. Such a request then goes to `fetch`, unless `maxBodySize` is lower:
+   *  the adapter still answers past that one. Miia passes its ceiling automatically via
+   *  `app.listen(port, serve)`. @default false (the adapter answers) */
+  fetchBodyLimit?: number | false
   /** Logger for unhandled handler errors. Defaults to `console`. Miia passes its internal logger automatically when used via `app.listen(port, hostname, serve)`. */
   logger?: LoggerLike
   /** Called once the server listens, with the Response class this adapter sends fastest.
@@ -916,12 +923,15 @@ export function serve(options: ServeOptions): Promise<ServerHandle> {
     hostname = '0.0.0.0',
     bufferThreshold = DEFAULT_BUFFER_THRESHOLD,
     maxBodySize = DEFAULT_MAX_BODY_SIZE,
+    fetchBodyLimit = false,
     logger = console,
     setResponseClass,
   } = options
 
   return new Promise((resolve, reject) => {
-    const httpServer = createServer(createListener(handler, port, hostname, bufferThreshold, logger, maxBodySize))
+    const httpServer = createServer(
+      createListener(handler, port, hostname, bufferThreshold, logger, maxBodySize, fetchBodyLimit),
+    )
 
     httpServer.once('error', reject)
     httpServer.listen(port, hostname, () => {
@@ -949,7 +959,10 @@ function createListener(
   bufferThreshold: number,
   logger: LoggerLike,
   maxBodySize: number | false,
+  fetchBodyLimit: number | false,
 ) {
+  // The handler answers a declared length over the cap, unless the cap is below its own limit: it would take the body
+  const handsOn = fetchBodyLimit !== false && maxBodySize !== false && maxBodySize >= fetchBodyLimit
   return (nodeReq: IncomingMessage, nodeRes: ServerResponse) => {
     try {
       const rawUrl = nodeReq.url ?? '/'
@@ -962,10 +975,12 @@ function createListener(
 
       const clHeader = hasBody ? nodeReq.headers['content-length'] : undefined
       const cl = clHeader != null ? +clHeader : -1
-      const shouldBuffer = hasBody && cl >= 0 && cl <= bufferThreshold
+      const overCap = maxBodySize !== false && cl > maxBodySize
+      // Over the cap it is streamed whatever its size: the buffer path counts nothing
+      const shouldBuffer = hasBody && cl >= 0 && cl <= bufferThreshold && !overCap
 
       // ── Early 413: declared Content-Length over the cap, handler never runs ──
-      if (maxBodySize !== false && hasBody && cl > maxBodySize) {
+      if (overCap && !handsOn) {
         send413(nodeRes)
         drainIncoming(nodeReq)
         return
@@ -1027,10 +1042,10 @@ function createListener(
         ensureCloseListener()
       } else if (hasBody) {
         // ── Stream path: large body, no Content-Length ──
-        // The ceiling for a body with no valid length (`!(cl >= 0)`: a malformed one is NaN). Core narrows the slot
-        // to the route's limit, and the stream `_getReal()` builds reads it on every chunk. Keep the write here and
-        // the read there: core depends on the slot staying assignable between the two.
-        if (maxBodySize !== false && !(cl >= 0)) req._bodyLimit = maxBodySize
+        // The ceiling for a body with no valid length (`!(cl >= 0)`: a malformed one is NaN) or one over it. Core
+        // moves the slot to the route's limit, and the stream `_getReal()` builds reads it on every chunk. Keep the
+        // write here and the read there: core depends on the slot staying assignable between the two.
+        if (maxBodySize !== false && (overCap || !(cl >= 0))) req._bodyLimit = maxBodySize
         ensureCloseListener()
       } else {
         req._ensureCloseListener = ensureCloseListener

@@ -83,7 +83,7 @@ export {
 } from './exceptions.js'
 
 // Body limit
-export { DEFAULT_BODY_LIMIT, countingLimitStream, applyBodyCeiling, isBodyLimitError } from './body-limit.js'
+export { DEFAULT_BODY_LIMIT, countingLimitStream, isBodyLimitError } from './body-limit.js'
 
 // Response
 export { ResponseBuilder } from './response.js'

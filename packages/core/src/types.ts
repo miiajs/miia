@@ -216,9 +216,16 @@ export interface ListenInfo {
    * The adapter's body cap, max(app `maxBodySize`, all `@BodyLimit` values), or `false` when limits are disabled;
    * undefined for a standalone `serve()`, which keeps its own 1 MiB default. For a body with no valid declared length
    * core narrows the request's `_bodyLimit` slot (null for no cap) to the route's limit, so an adapter that owns the
-   * body stream puts the slot on every such request, under `false` too.
+   * body stream puts the slot on every such request, under `false` too, and on one that declares more than the cap.
+   * Core lifts a slot that is not below `fetchBodyLimit` to `Infinity` for a route with `bodyLimit: false`.
    */
   maxBodySize?: number | false
+  /**
+   * The ceiling `fetch` itself holds a body to, or `false` when limits are disabled. Core answers a declared length
+   * over it with a 413 that has the headers of the global middleware (CORS), so an adapter whose `maxBodySize` is not
+   * below it hands such a request to `fetch` instead of refusing it.
+   */
+  fetchBodyLimit?: number | false
   /**
    * Called by an adapter once it listens, with the Response class its writer sends fastest. The `fetch` of this
    * `listen()` then builds core's own responses with it: a returned value, `ctx.res`, a 404, an error. A Response the

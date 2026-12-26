@@ -13,7 +13,10 @@ export function isBodyLimitError(error: unknown): error is Error {
   return error instanceof Error && (error.name === 'PayloadTooLargeError' || isBunBodyLimitError(error))
 }
 
-/** Bun rejects an oversized body with a plain Error; this is the only way to recognise it. */
+/**
+ * Bun rejects a body over `maxRequestBodySize` with a plain Error; this is the only way to recognise it. Core's own
+ * listen() sets no such cap, an adapter over Bun.serve may.
+ */
 export function isBunBodyLimitError(error: unknown): error is Error {
   return error instanceof Error && error.message === 'Request body exceeded maxRequestBodySize'
 }
@@ -25,36 +28,14 @@ export function isBunBodyLimitError(error: unknown): error is Error {
  * writable cancels the source stream.
  */
 export function countingLimitStream(limit: number): TransformStream<Uint8Array, Uint8Array> {
-  return countingStream({ limit })
-}
-
-/** countingLimitStream with a limit read from `slot` on every chunk, so it can be lowered while the body is read. */
-function countingStream(slot: { limit: number }): TransformStream<Uint8Array, Uint8Array> {
   let total = 0
   return new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
       total += chunk.byteLength
-      if (total > slot.limit) throw new PayloadTooLargeException(`Request body exceeded ${slot.limit} byte limit`)
+      if (total > limit) throw new PayloadTooLargeException(`Request body exceeded ${limit} byte limit`)
       controller.enqueue(chunk)
     },
   })
-}
-
-/**
- * Re-wraps a Request whose body has no Content-Length (chunked) so its body
- * stream errors past `ceiling` bytes. The returned Request has a `_bodyLimit`
- * slot that lowers the limit, which core narrows to the matched route's own.
- * CL-framed requests are returned as-is: the runtime enforces Content-Length
- * framing and the per-route check rejects oversized declared lengths. So is a
- * request whose body is already read or locked. Used by Miia.listen()'s Deno
- * branch, where the runtime has no native body size limit.
- */
-export function applyBodyCeiling(req: Request, ceiling: number): Request {
-  // Content-Length first: on Deno `req.body` makes a stream, which a CL-framed body read with `json()` never needs
-  if (req.headers.has('content-length') || req.body === null) return req
-  // A locked body that nobody read is not `bodyUsed` on Node and Deno, and pipeThrough() would throw on it
-  if (req.bodyUsed || req.body.locked) return req
-  return limitedRequest(req, ceiling)
 }
 
 const requestBodyUsed = Object.getOwnPropertyDescriptor(globalThis.Request?.prototype ?? {}, 'bodyUsed')?.get
@@ -78,14 +59,49 @@ export function hasUncountedBody(req: Request): boolean {
 }
 
 /**
- * `req` with its body counted against `limit`, and a `_bodyLimit` accessor that lowers it. The original's body is
- * taken: it reads `bodyUsed === true` once the copy is read.
+ * The body of `req`, erroring past `slot.limit` bytes. The limit is read on every chunk, so one lowered while the body
+ * arrives counts what came before.
+ *
+ * The original is locked by the first read, not before (an eager `pipeThrough()` would lock it here): Deno neither
+ * drains nor closes the connection of a locked body nobody reads, so a client that sends everything before it reads
+ * the answer hangs, and a request handed to `app.fetch` stays usable for its owner when no handler read it.
+ */
+function countedBody(req: Request, slot: { limit: number }): ReadableStream<Uint8Array> {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
+  let total = 0
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        reader ??= req.body!.getReader()
+        const { done, value } = await reader.read()
+        if (!done) total += value.byteLength
+        // At the end too: the limit may have been lowered after the last chunk was counted
+        if (total > slot.limit) {
+          const error = new PayloadTooLargeException(`Request body exceeded ${slot.limit} byte limit`)
+          controller.error(error)
+          reader.cancel(error).catch(() => {})
+          return
+        }
+        if (done) controller.close()
+        else controller.enqueue(value)
+      },
+      cancel(reason) {
+        return (reader ?? req.body!).cancel(reason)
+      },
+    },
+    { highWaterMark: 0 },
+  )
+}
+
+/**
+ * `req` with its body counted against `limit`, and a `_bodyLimit` accessor that moves it. The body stays with the
+ * original until the copy is read; from then on the original reads `bodyUsed === true`.
  * @internal
  */
 export function limitedRequest(req: Request, limit: number): Request {
   const slot = { limit }
   const limited = new Request(req, {
-    body: req.body!.pipeThrough(countingStream(slot)),
+    body: countedBody(req, slot),
     // `duplex` is required for stream bodies but missing from RequestInit
     // typings under types: [node, bun, deno] - hence the cast.
     duplex: 'half',

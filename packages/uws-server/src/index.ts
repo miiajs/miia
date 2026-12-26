@@ -16,11 +16,15 @@ import type { HttpResponse, us_listen_socket } from 'uWebSockets.js'
  * - After `res.onAborted()` any call on `res` is undefined behaviour: every cork / write / end checks `aborted`.
  * - Ending the response errors an unread request body, so a read started and never awaited rejects.
  *
- * The `_bodyLimit` slot: a request with a body and no valid Content-Length carries the cap its stream is held to,
- * `maxBodySize` or null for none. @miiajs/core narrows it to the matched route's limit after routing. The slot is an
- * accessor whose write is checked against the bytes already received: a body that arrived whole before routing sits
- * in the stream's queue past the count. Past it the stream errors with an Error named 'PayloadTooLargeError' (this
- * package does not depend on core), which core answers with a 413.
+ * A declared Content-Length over `maxBodySize` gets a 413 before the handler runs, unless the handler limits bodies
+ * itself (`fetchBodyLimit`), as core does: its 413 has the headers of the global middleware.
+ *
+ * The `_bodyLimit` slot: a request whose body declares no valid Content-Length, or one over `maxBodySize`, carries the
+ * cap its stream is held to, `maxBodySize` or null for none. After routing @miiajs/core narrows it to the matched
+ * route's limit, or lifts it to Infinity for a route without one. The slot is an accessor whose write is checked
+ * against the bytes already received: a body that arrived whole before routing sits in the stream's queue past the
+ * count. Past it the stream errors with an Error named 'PayloadTooLargeError' (this package does not depend on core),
+ * which core answers with a 413.
  */
 
 // ─── Symbols ─────────────────────────────────────────────────
@@ -485,12 +489,18 @@ export interface ServeOptions {
    *  @default 262144 (256KB) */
   bodyHighWaterMark?: number
   /** Max request body size in bytes. A larger declared Content-Length gets an immediate
-   *  413 response (handler never runs); chunked bodies error mid-stream past the cap,
-   *  or past the lower limit @miiajs/core writes to the request's `_bodyLimit` for the
-   *  matched route (the body stream rejects with an Error named 'PayloadTooLargeError',
-   *  which @miiajs/core maps to a 413). `false` disables the cap. Miia passes its computed
-   *  ceiling automatically via `app.listen(port, serve)`. @default 1048576 (1MB) */
+   *  413 response (handler never runs) unless `fetchBodyLimit` leaves it to the handler;
+   *  a body read past the cap, or past the limit @miiajs/core writes to the request's
+   *  `_bodyLimit` for the matched route, errors mid-stream (the body stream rejects with an
+   *  Error named 'PayloadTooLargeError', which @miiajs/core maps to a 413). `false` disables
+   *  the cap. Miia passes its computed ceiling automatically via `app.listen(port, serve)`.
+   *  @default 1048576 (1MB) */
   maxBodySize?: number | false
+  /** The limit `fetch` holds a body to by itself, answering a larger declared Content-Length
+   *  with its own 413. Such a request then goes to `fetch`, unless `maxBodySize` is lower:
+   *  the adapter still answers past that one. Miia passes its ceiling automatically via
+   *  `app.listen(port, serve)`. @default false (the adapter answers) */
+  fetchBodyLimit?: number | false
   /** Logger for unhandled handler errors. Defaults to `console`. Miia passes its internal logger automatically when used via `app.listen(port, hostname, serve)`. */
   logger?: LoggerLike
   /** Called once the server listens, with the Response class this adapter sends fastest.
@@ -505,6 +515,7 @@ export const serve = async ({
   bufferThreshold = DEFAULT_BUFFER_THRESHOLD,
   bodyHighWaterMark = DEFAULT_BODY_HIGH_WATER_MARK,
   maxBodySize = DEFAULT_MAX_BODY_SIZE,
+  fetchBodyLimit = false,
   logger = console,
   setResponseClass,
 }: ServeOptions): Promise<{ close(): Promise<void> }> => {
@@ -512,6 +523,8 @@ export const serve = async ({
     throw new TypeError(`[uws-server] bodyHighWaterMark must be an integer >= 1, got ${bodyHighWaterMark}`)
   }
 
+  // The handler answers a declared length over the cap, unless the cap is below its own limit: it would take the body
+  const handsOn = fetchBodyLimit !== false && maxBodySize !== false && maxBodySize >= fetchBodyLimit
   let listenSocket: us_listen_socket | null = null
 
   // Requests dispatched and not yet answered or aborted - close() waits for them
@@ -567,7 +580,8 @@ export const serve = async ({
     // needed. No onData handler is registered on this path, so uWS discards
     // the incoming body itself. The connection cannot carry another request
     // until that body is through, so the answer says Connection: close.
-    if (maxBodySize !== false && hasBody && contentLength > maxBodySize) {
+    const overCap = maxBodySize !== false && hasBody && contentLength > maxBodySize
+    if (overCap && !handsOn) {
       res.cork(() => {
         res.writeStatus('413')
         res.writeHeader('content-type', 'application/json')
@@ -577,13 +591,14 @@ export const serve = async ({
       return
     }
 
-    const shouldBuffer = hasBody && contentLength >= 0 && contentLength <= bufferThreshold
-    // A body with no valid Content-Length is capped in-stream at the request's `_bodyLimit`: the cap to start with
-    // (null for none), narrowed by @miiajs/core to the matched route's own limit. uWS enforces the framing of a
-    // declared length, and an oversized one was refused above. `!(contentLength >= 0)`, not `< 0`: a malformed header
-    // yields NaN, for which both the early 413 and `< 0` are false.
-    const unframed = hasBody && !(contentLength >= 0)
-    let bodyLimit = unframed && maxBodySize !== false ? maxBodySize : null
+    // Over the cap it is streamed whatever its size: the buffer path counts nothing
+    const shouldBuffer = hasBody && contentLength >= 0 && contentLength <= bufferThreshold && !overCap
+    // A body with no valid Content-Length, or one over the cap that went on to the handler, is capped in-stream at the
+    // request's `_bodyLimit`: the cap to start with (null for none), moved by @miiajs/core to the matched route's own
+    // limit. uWS enforces the framing of any other declared length. `!(contentLength >= 0)`, not `< 0`: a malformed
+    // header yields NaN, for which both `overCap` and `< 0` are false.
+    const limited = hasBody && (overCap || !(contentLength >= 0))
+    let bodyLimit = limited && maxBodySize !== false ? maxBodySize : null
     let received = 0
 
     let body: ReadableStream<Uint8Array> | undefined
@@ -599,8 +614,8 @@ export const serve = async ({
     let writing = false
     // The reader of a streamed response body - a client gone while it waits for the source cancels the source
     let reading: ReadableStreamDefaultReader<unknown> | null = null
-    // Set for a body core may narrow the limit of: the `_bodyLimit` write of the request
-    let narrowBodyLimit: ((limit: number | null) => void) | null = null
+    // Set for a body whose limit core may move: the `_bodyLimit` write of the request
+    let writeBodyLimit: ((limit: number | null) => void) | null = null
 
     if (shouldBuffer) {
       // ── Buffer path: small body accumulated natively in C++ ──
@@ -633,10 +648,10 @@ export const serve = async ({
           /* already closed */
         }
       }
-      if (unframed) {
+      if (limited) {
         // Checked against what has arrived: a body that came whole before routing sits in the stream's queue, past
         // the count in onData
-        narrowBodyLimit = (limit) => {
+        writeBodyLimit = (limit) => {
           bodyLimit = limit
           if (limit !== null && received > limit) overLimit(limit)
         }
@@ -735,8 +750,8 @@ export const serve = async ({
         }
       }
     })
-    if (narrowBodyLimit !== null) {
-      Object.defineProperty(request, '_bodyLimit', { get: () => bodyLimit, set: narrowBodyLimit })
+    if (writeBodyLimit !== null) {
+      Object.defineProperty(request, '_bodyLimit', { get: () => bodyLimit, set: writeBodyLimit })
     }
 
     // ── 4. Response helpers (close over res, aborted) ────────

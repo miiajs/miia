@@ -43,9 +43,9 @@ export interface AddRouteOptions {
    */
   skippedGuardClasses?: Set<unknown> | null
   /**
-   * Max request body size in bytes for this route (checked against the declared
-   * Content-Length after matching). Defaults to `Router.defaultBodyLimit`.
-   * `false` disables the check for this route.
+   * Max request body size in bytes for this route: a declared Content-Length is
+   * checked after matching, a chunked body is counted as it is read. Defaults to
+   * `Router.defaultBodyLimit`. `false` is no limit, whatever the app's own is.
    */
   bodyLimit?: number | false
   /**
@@ -172,8 +172,9 @@ export class Router {
   }
 
   /**
-   * Adapter-level body cap: max(default, all per-route limits); `false` when
-   * the app default is disabled. Read by Miia.listen() after init.
+   * The most any route with a limit takes: max(default, all per-route limits);
+   * `false` when the app default is disabled. What holds before a route is
+   * matched: for a body a global middleware reads, and as the adapter's cap.
    */
   get adapterBodyCeiling(): number | false {
     return this.defaultBodyLimit === false ? false : Math.max(this.defaultBodyLimit, this.maxRouteBodyLimit)
