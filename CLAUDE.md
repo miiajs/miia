@@ -171,7 +171,7 @@ Buckets, stacking, headers, stores, `blockDuration`: `packages/rate-limit/CLAUDE
 - **Validated on consume, per handler:** `safeParse()` runs before the handler and before any `@Idempotent` claim. `publish()` runs no schema - types only.
 - **`reject`:** a failure, or a `safeParse()` that throws, returns `HandlerResult` `{ status: 'reject', error }`; both transports dead-letter it at once, no retry. Custom transports must handle `reject`.
 - **JSON-form schemas:** `z.coerce.date()`, not `z.date()`. Schemas must be synchronous.
-- **`publish(..., { ttl })`** (ms) decides delivery: the bus skips an expired message before each run of the handler, on every transport.
+- **`publish(..., { ttl })`** (ms) decides delivery: the bus skips an expired message before each run of the handler, on every transport. **`redisStreamsTransport({ retention: { processed, deadLetters } })`** decides storage: ms or `'forever'`, by default an entry is removed once every group has processed it and dead letters stay.
 
 `dlqEvent()`, `meta.lastError`, the transports' side: `packages/messaging/CLAUDE.md`.
 

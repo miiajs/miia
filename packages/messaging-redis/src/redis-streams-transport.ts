@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
+import { inspect } from 'node:util'
 import { Logger } from '@miiajs/core'
 import {
   DEFAULT_RETRY,
@@ -24,6 +25,7 @@ import {
   DEFAULT_BLOCK_MS,
   DEFAULT_DRAIN_TIMEOUT_MS,
   DEFAULT_MIN_IDLE_MS,
+  DEFAULT_RETENTION,
   DEFAULT_RETRY_INTERVAL_MS,
   FAILURE_LOG_BURST,
   FAILURE_LOG_WINDOW_MS,
@@ -33,7 +35,7 @@ import {
   PENDING_PAGE,
 } from './constants.js'
 import { describeError, resolveSocketTimeout } from './connection.js'
-import { DLQ_SCRIPT, PARK_RETRY_SCRIPT } from './retry-queue.js'
+import { DLQ_SCRIPT, PARK_RETRY_SCRIPT, RETENTION_SCRIPT } from './retry-queue.js'
 import { parseEnvelopeFromFields } from './serialization.js'
 
 /** Derived from the writer so the dead-letter check cannot drift from the naming it is checking for. */
@@ -46,6 +48,14 @@ const DLQ_SUFFIX = dlqTopic('')
  */
 const OWNER_SUFFIX = '__([^_](?:(?!__).)*_\\d+(?:_[0-9a-f]{8})?)$'
 const OWNER_PATTERN = new RegExp(OWNER_SUFFIX)
+
+/** How long entries stay in their streams, in ms, or `'forever'`. */
+export interface RetentionConfig {
+  /** Entries every consumer group of the topic is done with, from publish. Default `0`: removed at once. */
+  processed: number | 'forever'
+  /** Records of `<topic>.dlq`, from the move there. Default `'forever'`; `0` removes one once its handler is done. */
+  deadLetters: number | 'forever'
+}
 
 export interface RedisStreamsTransportOptions {
   /** Redis URL (e.g. `redis://localhost:6379`). Mutually exclusive with `client`. */
@@ -80,6 +90,12 @@ export interface RedisStreamsTransportOptions {
    * it crosses the horizon, so this sizes duplicate work, not loss.
    */
   drainTimeoutMs?: number
+  /**
+   * How long the streams of the subscribed topics keep what is processed. Never removes an entry an existing consumer
+   * group still needs - unread, running or in retry - so one such entry also holds everything after it. The shortest
+   * window of all services on a topic wins. Default `{ processed: 0, deadLetters: 'forever' }`.
+   */
+  retention?: Partial<RetentionConfig>
 }
 
 /**
@@ -145,11 +161,35 @@ function backoffLevelMs(attempt: number, retry: RetryConfig): number {
   return Math.ceil(nextBackoffMs(attempt, retry))
 }
 
+/** Strict, since anything ignored here falls back to deleting: `'forever'` for the whole option, a typo in a key. */
+function resolveRetention(value: Partial<RetentionConfig> | undefined): RetentionConfig {
+  if (value === undefined) return DEFAULT_RETENTION
+  const proto = typeof value === 'object' && value !== null ? Object.getPrototypeOf(value) : undefined
+  if (proto === undefined || (proto !== null && Object.getPrototypeOf(proto) !== null)) {
+    throw new Error(
+      `[messaging-redis] retention must be an object with \`processed\` and \`deadLetters\` - got ${inspect(value)}`,
+    )
+  }
+  for (const [key, ms] of Object.entries(value)) {
+    if (!Object.hasOwn(DEFAULT_RETENTION, key)) {
+      throw new Error(`[messaging-redis] Unknown retention key '${key}', expected \`processed\` or \`deadLetters\``)
+    }
+    if (ms === undefined || ms === 'forever' || (Number.isFinite(ms) && ms >= 0)) continue
+    throw new Error(`[messaging-redis] retention.${key} must be a number of ms >= 0 or 'forever' - got ${inspect(ms)}`)
+  }
+  const resolve = (ms: number | 'forever') => (ms === 'forever' ? ms : Math.ceil(ms))
+  return {
+    processed: resolve(value.processed ?? DEFAULT_RETENTION.processed),
+    deadLetters: resolve(value.deadLetters ?? DEFAULT_RETENTION.deadLetters),
+  }
+}
+
 // Signatures for the Lua commands registered via ioredis defineCommand().
 // TS doesn't learn those dynamically, so we keep them as a narrow cast target.
 interface LuaCommands {
   parkRetry(streamKey: string, group: string, entryId: string, consumer: string, idleMs: number): Promise<number>
   moveToDlq(streamKey: string, dlqKey: string, group: string, entryId: string, envelopeJson: string): Promise<number>
+  applyRetention(streamKey: string, keepMs: number, deadLetters: 0 | 1, ...groups: string[]): Promise<number>
 }
 
 /**
@@ -163,7 +203,8 @@ interface LuaCommands {
  *   on the delivery that returned it, with no retry.
  * - **Housekeeping**, every `retryIntervalMs` per (topic, group): `XPENDING ... IDLE <horizon>`, then claim and
  *   redeliver. A retry whose backoff elapsed and an entry whose consumer died are the same thing here, so crash
- *   recovery needs no branch of its own.
+ *   recovery needs no branch of its own. The pass ends with `retention`, which trims every entry all groups on the
+ *   stream are done with.
  * - **Heartbeat**, every `horizon / 2`: `XCLAIM ... IDLE 0 JUSTID` over the entries this process is still handling, so
  *   a slow handler does not have to fit inside the horizon. Same stalled-job caveat as BullMQ's `lockRenewTime` - a
  *   handler that blocks the event loop past `horizon / 2` can still lose its entry.
@@ -212,6 +253,15 @@ export class RedisStreamsTransport implements MessageTransport {
   private readonly blockMs: number
   private readonly socketTimeoutMs: number
   private readonly drainTimeoutMs: number
+  private readonly retention: RetentionConfig
+  /** The retention script was denied, so nothing is trimmed. */
+  private retentionDisabled = false
+  /**
+   * `${topic}\0${group}` of every `subscribe()` that is running or failed. Any of them holds retention on every stream:
+   * the bus subscribes its handlers one by one, and the first must not get a backlog removed before the group of the
+   * next one exists.
+   */
+  private unsettledSubscribes = new Set<string>()
   private pendingDeliveries = new Set<Promise<void>>()
   /**
    * `topic -> group -> entry id -> owning consumer`. Keeps housekeeping off entries we are still handling, and batches
@@ -255,6 +305,7 @@ export class RedisStreamsTransport implements MessageTransport {
     // Before any client exists, so a bad value leaves nothing to close.
     this.blockMs = options.blockMs ?? DEFAULT_BLOCK_MS
     this.socketTimeoutMs = resolveSocketTimeout(options.socketTimeoutMs, this.blockMs)
+    this.retention = resolveRetention(options.retention)
     if (options.client) {
       if (options.client.options.replyMapping === 'resp3') {
         throw new Error(
@@ -310,6 +361,7 @@ export class RedisStreamsTransport implements MessageTransport {
     }
     c.defineCommand('parkRetry', { numberOfKeys: 1, lua: PARK_RETRY_SCRIPT })
     c.defineCommand('moveToDlq', { numberOfKeys: 2, lua: DLQ_SCRIPT })
+    c.defineCommand('applyRetention', { numberOfKeys: 1, lua: RETENTION_SCRIPT })
   }
 
   private get lua(): LuaCommands {
@@ -799,6 +851,8 @@ export class RedisStreamsTransport implements MessageTransport {
     // Its group and lanes would outlive the quit in `onDestroy()`.
     if (this.stopping) throw new Error('[messaging-redis] subscribe() after shutdown started')
     const group = options.group ?? 'default'
+    const pair = `${topic}\0${group}`
+    this.unsettledSubscribes.add(pair)
     const concurrency = options.concurrency ?? 1
     // Defensive default - the bus resolves and validates `mode` upstream, but direct callers may omit it.
     const mode: DispatchMode = options.mode ?? this.defaultMode
@@ -815,7 +869,7 @@ export class RedisStreamsTransport implements MessageTransport {
 
     const initialPosition = options.initialPosition ?? 'latest'
     await this.ensureGroup(topic, group, initialPosition, isBroadcast)
-    if (isBroadcast) this.broadcastGroups.set(`${topic}\0${group}`, { topic, group })
+    if (isBroadcast) this.broadcastGroups.set(pair, { topic, group })
     await this.seedLastRead(topic, group)
 
     // Lane fan-out: batch reads `COUNT=concurrency` on one lane (head-of-line within the batch), sliding spawns
@@ -865,6 +919,8 @@ export class RedisStreamsTransport implements MessageTransport {
         this.logger.error(`Consumer loop ${topic} lane ${i} terminated`, String(err))
       })
     }
+    // Not at once: a caller awaiting this one starts its next subscribe() before the timer fires, so there is no gap.
+    setTimeout(() => this.unsettledSubscribes.delete(pair), 0)
 
     return {
       unsubscribe: async () => {
@@ -882,6 +938,10 @@ export class RedisStreamsTransport implements MessageTransport {
             const known = this.lastRead.get(topic)
             known?.delete(group)
             if (known?.size === 0) this.lastRead.delete(topic)
+          }
+          const trimmed = this.retentionStreams()
+          for (const stream of [topic, dlqTopic(topic)]) {
+            if (!trimmed.has(stream)) this.failures.delete(`retention ${stream}`)
           }
         }
         // Each lane's in-flight BLOCK rejects and the loop exits via `aborted`.
@@ -1123,8 +1183,9 @@ export class RedisStreamsTransport implements MessageTransport {
     await this.lua.moveToDlq(sub.topic, dlqTopic(sub.topic), sub.group, id, dlqEnvelope)
   }
 
-  /** One housekeeping pass: a PEL sweep per subscribed (topic, group) pair. */
+  /** One housekeeping pass: a PEL sweep per subscribed (topic, group) pair, then retention. */
   private async runRetryPass(): Promise<void> {
+    const deadline = Date.now() + this.retryIntervalMs
     // `unsubscribe()` splices the live array, so iterate a snapshot. Pairs are deduplicated: two subscriptions on one
     // (topic, group) are competing consumers, and a single sweep serves both.
     const pairs = new Map<string, Map<string, ActiveSub>>()
@@ -1150,6 +1211,53 @@ export class RedisStreamsTransport implements MessageTransport {
               String(err),
             ),
         )
+      }
+    }
+
+    await this.applyRetention(deadline)
+  }
+
+  /**
+   * Streams `retention` applies to, with the ms each keeps: every subscribed topic and its `.dlq`. A name ending in
+   * `.dlq` follows `deadLetters` whoever chose it. One kept forever is left out.
+   */
+  private retentionStreams(): Map<string, number> {
+    const streams = new Map<string, number>()
+    for (const { topic } of this.subs) {
+      for (const stream of [topic, dlqTopic(topic)]) {
+        const keep = stream.endsWith(DLQ_SUFFIX) ? this.retention.deadLetters : this.retention.processed
+        if (keep !== 'forever') streams.set(stream, keep)
+      }
+    }
+    return streams
+  }
+
+  /** Trim every stream down to what `retention` keeps, a batch per call and at least one, until `deadline`. */
+  private async applyRetention(deadline: number): Promise<void> {
+    if (this.retentionDisabled) return
+    for (const [stream, keepMs] of this.retentionStreams()) {
+      try {
+        let removed: number
+        do {
+          // Checked with no await before the call: a subscribe() that starts later creates its group after this trim.
+          if (this.stopping || this.unsettledSubscribes.size > 0) return
+          const groups = this.subs.filter((s) => s.topic === stream).map((s) => s.group)
+          const deadLetters = stream.endsWith(DLQ_SUFFIX) ? 1 : 0
+          removed = await this.lua.applyRetention(stream, keepMs, deadLetters, ...groups)
+        } while (removed > 0 && Date.now() < deadline)
+        this.reportSuccess(`retention ${stream}`)
+      } catch (err) {
+        const msg = String(err)
+        // A command denied inside a script comes back without the NOPERM code.
+        if (msg.includes('NOPERM') || msg.includes('ACL failure in script')) {
+          this.retentionDisabled = true
+          this.logger.warn(
+            `Retention on ${stream} rejected - it is off, and streams keep every entry. Grant EVALSHA, EVAL, EXISTS, ` +
+              `XINFO, XPENDING, TIME and XTRIM on the topics and their .dlq streams to turn it on: ${msg}`,
+          )
+          return
+        }
+        this.reportFailure(`retention ${stream}`, `retention failed for ${stream}`, msg)
       }
     }
   }

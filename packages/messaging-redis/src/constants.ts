@@ -42,3 +42,5 @@ export const ALIVE_KEY_PREFIX = 'miia:messaging:alive:'
 export const ALIVE_TTL_MS = 30000
 /** Liveness key refresh cadence - a third of the TTL, so one missed write still leaves a 10s margin. */
 export const ALIVE_REFRESH_MS = 10000
+/** Default `retention`: a processed entry leaves its stream at once, a dead letter stays. */
+export const DEFAULT_RETENTION = { processed: 0, deadLetters: 'forever' } as const
