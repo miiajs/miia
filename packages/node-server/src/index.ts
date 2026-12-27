@@ -613,12 +613,17 @@ async function sendFullResponse(nodeRes: ServerResponse, response: Response): Pr
   }
 
   try {
-    const headers = headersToObject(response.headers)
+    const headers: OutgoingHttpHeaders = headersToObject(response.headers)
     const declared = headers['content-length'] as string | undefined
     if (declared !== undefined) {
       if (body !== null || response.status === 304 || nodeRes.req.method === 'HEAD') {
-        if (!DECLARED_LENGTH.test(declared)) delete headers['content-length']
-        else if (body !== null && nodeRes.req.method !== 'HEAD') nodeRes.strictContentLength = true
+        if (!DECLARED_LENGTH.test(declared)) {
+          delete headers['content-length']
+        } else if (body !== null && nodeRes.req.method !== 'HEAD') {
+          nodeRes.strictContentLength = true
+          // As a number: Node before 22.15 compares a string with the bytes written, and no length matches
+          headers['content-length'] = +declared
+        }
       } else if (response.status === 204 || response.status < 200) {
         delete headers['content-length']
       } else {
