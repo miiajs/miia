@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import type { LoggerService } from '../src/index.js'
-import { ConsoleLogger, Logger, Miia } from '../src/index.js'
+import { ConsoleLogger, Logger, LogLevel, Miia } from '../src/index.js'
 
 const ESC = '\x1b['
 
@@ -64,6 +64,61 @@ describe('ConsoleLogger colors', () => {
     process.env.NO_COLOR = '1'
     const [line] = lines('log', () => new ConsoleLogger({ colors: true }).log('hello'))
     expect(line).toContain(ESC)
+  })
+})
+
+describe('Logger.error()', () => {
+  const initial = Logger.getLogger()
+
+  afterEach(() => {
+    Logger.setLogger(initial)
+  })
+
+  it('hands the thrown value on, under its own context', () => {
+    const calls: unknown[][] = []
+    Logger.setLogger({
+      log() {},
+      warn() {},
+      error(...args) {
+        calls.push(args)
+      },
+    })
+    const thrown = { any: 'value' }
+    new Logger('Own').error('boom', 'trace', undefined, thrown)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].slice(0, 3)).toEqual(['boom', 'trace', 'Own'])
+    expect(calls[0][3]).toBe(thrown)
+  })
+
+  it('writes an unhandled error as one JSON line, its trace as text and nothing else of it', async () => {
+    const error = Object.assign(new Error('boom', { cause: new Error('root') }), { detail: 'a@b.c exists' })
+    const logger = { json: true, level: LogLevel.ERROR }
+    const app = new Miia({ logger, shutdownHooks: false }).addRoute('GET', '/:id', () => {
+      throw error
+    })
+    const written: string[] = []
+    const errors = spyOn(console, 'error').mockImplementation((line) => {
+      written.push(line)
+    })
+    try {
+      expect((await app.fetch(new Request('http://localhost/1'))).status).toBe(500)
+    } finally {
+      errors.mockRestore()
+      await app.destroy()
+    }
+    expect(written).toHaveLength(1)
+    const { timestamp, pid, trace, ...entry } = JSON.parse(written[0])
+    expect(entry).toEqual({
+      app: 'Miia',
+      level: 'ERROR',
+      message: 'Unhandled error in GET /:id',
+      context: 'RequestHandler',
+    })
+    expect(trace).toStartWith('Error: boom\n')
+    expect(trace).toContain('\n[cause]: Error: root\n')
+    expect(trace).not.toContain('a@b.c')
+    expect(typeof timestamp).toBe('string')
+    expect(typeof pid).toBe('number')
   })
 })
 

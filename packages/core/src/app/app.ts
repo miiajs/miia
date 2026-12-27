@@ -23,7 +23,7 @@ import {
   PayloadTooLargeException,
 } from '../exceptions.js'
 import type { LoggerConfig, LoggerService } from '../logger.js'
-import { ConsoleLogger, Logger } from '../logger.js'
+import { ConsoleLogger, Logger, errorTrace } from '../logger.js'
 import { CookieJar } from '../cookies.js'
 import { getMeta, INJECTABLE } from '../decorators/index.js'
 import type { InjectableMeta } from '../decorators/index.js'
@@ -331,13 +331,13 @@ export class Miia {
           })
           .catch((error) => {
             cancelResult(result)
-            return this.fail(error, ctx)
+            return this.fail(error, ctx, pathname)
           })
       }
       return this.respond(result, ctx, method)
     } catch (error) {
       cancelResult(result)
-      return this.fail(error, ctx)
+      return this.fail(error, ctx, pathname)
     }
   }
 
@@ -686,7 +686,7 @@ export class Miia {
       try {
         this.capBody(ctx)
       } catch (error) {
-        return Promise.resolve(this.fail(error, ctx))
+        return Promise.resolve(this.fail(error, ctx, pathname))
       }
     }
     let result: unknown
@@ -729,7 +729,7 @@ export class Miia {
       .catch((error) => {
         // A global middleware threw after the handler returned, or respond() did
         cancelResult(result)
-        return this.fail(error, ctx)
+        return this.fail(error, ctx, pathname)
       })
   }
 
@@ -800,10 +800,10 @@ export class Miia {
   }
 
   /** The error response, then the request scope ends - even when building it throws. */
-  private fail(error: unknown, ctx: Context): Response {
+  private fail(error: unknown, ctx: Context, pathname: string): Response {
     ctx._serialized = UNSERIALIZED
     try {
-      return this.handleError(error, ctx)
+      return this.handleError(error, ctx, pathname)
     } finally {
       if (ctx._scope instanceof Map) ctx.res._detachHeaders()
       ctx._endScope()
@@ -899,7 +899,16 @@ export class Miia {
     if (hasUncountedBody(req)) ctx._limitBody(ceiling)
   }
 
-  private handleError(error: unknown, ctx: Context): Response {
+  /**
+   * The route's pattern, not the path: a value in it can be a token. Matched again here, so a request that works pays
+   * nothing.
+   */
+  private unhandledMessage(method: string, pathname: string): string {
+    const matched = this.router.match(method, pathname)
+    return `Unhandled error in ${method} ${matched === null ? '(no route)' : `/${matched.pattern}`}`
+  }
+
+  private handleError(error: unknown, ctx: Context, pathname: string): Response {
     // Before the logger, which can throw, and the return for a ctx.res without headers, which stream() leaves
     cancelBody(bodyOf(ctx.res))
     let httpError: HttpException
@@ -910,7 +919,7 @@ export class Miia {
       // An adapter's or Bun's body cap, exceeded while the body was read
       httpError = new PayloadTooLargeException(error.message)
     } else {
-      this.logger.error('Unhandled error', error instanceof Error ? error.stack : String(error), 'RequestHandler')
+      this.logger.error(this.unhandledMessage(ctx.req.method, pathname), errorTrace(error), 'RequestHandler', error)
       httpError = new InternalServerException()
     }
 

@@ -12,11 +12,40 @@ export enum LogLevel {
 export interface LoggerService {
   log(message: string, context?: string): void
 
-  error(message: string, trace?: string, context?: string): void
+  /** `error` is the value that was thrown, for a logger that keeps more of it than its text. */
+  error(message: string, trace?: string, context?: string, error?: unknown): void
 
   warn(message: string, context?: string): void
 
   debug?(message: string, context?: string): void
+}
+
+const MAX_CAUSES = 5
+
+/** The stack with those of the error's `cause` chain, each with its `code` - a stack alone names neither. Never throws. */
+export function errorTrace(error: unknown): string {
+  let text = ''
+  try {
+    text = describe(error)
+    const seen = new Set([error])
+    let cause = error instanceof Error ? error.cause : undefined
+    for (let i = 0; i < MAX_CAUSES && cause !== undefined && !seen.has(cause); i++) {
+      seen.add(cause)
+      text += `\n[cause]: ${describe(cause)}`
+      cause = cause instanceof Error ? cause.cause : undefined
+    }
+    return text
+  } catch {
+    // A getter that throws, a value with no string form
+    return text === '' ? '(an error that cannot be printed)' : text
+  }
+}
+
+function describe(error: unknown): string {
+  if (!(error instanceof Error)) return String(error)
+  const code = (error as { code?: unknown }).code
+  const text = error.stack || String(error)
+  return typeof code === 'number' || (typeof code === 'string' && /^[\w.-]+$/.test(code)) ? `(${code}) ${text}` : text
 }
 
 // ─── Logger Config ──────────────────────────────────────────────
@@ -153,8 +182,8 @@ export class Logger implements LoggerService {
     Logger.instance.log(message, context ?? this.context)
   }
 
-  error(message: string, trace?: string, context?: string): void {
-    Logger.instance.error(message, trace, context ?? this.context)
+  error(message: string, trace?: string, context?: string, error?: unknown): void {
+    Logger.instance.error(message, trace, context ?? this.context, error)
   }
 
   warn(message: string, context?: string): void {

@@ -26,6 +26,8 @@ export interface MatchResult {
   params: Record<string, string>
   bodyLimit: number | false
   compiledPipeline?: Pipeline
+  /** The path the route is served at, as registered, with no leading slash: `users/:id`. */
+  pattern: string
 }
 
 export interface AddRouteOptions {
@@ -94,7 +96,13 @@ function search(node: TrieNode, segments: string[], i: number): RouteEntry | nul
 }
 
 function toMatch(entry: RouteEntry, params: Record<string, string>): MatchResult {
-  return { handler: entry.handler, params, bodyLimit: entry.bodyLimit, compiledPipeline: entry.compiledPipeline }
+  return {
+    handler: entry.handler,
+    params,
+    bodyLimit: entry.bodyLimit,
+    compiledPipeline: entry.compiledPipeline,
+    pattern: entry.pattern,
+  }
 }
 
 /** A param is one segment, so it is decoded whole; one that does not decode stays as the client sent it. */

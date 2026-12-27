@@ -421,7 +421,7 @@ describe('body limit - Bun maxRequestBodySize error', () => {
     const errors: string[] = []
     const res = await capturingApp(Ctrl, errors).fetch(bunRequest('/items', 'Request body exceeded the limit'))
     expect(res.status).toBe(500)
-    expect(errors).toEqual(['Unhandled error'])
+    expect(errors).toEqual(['Unhandled error in POST /items'])
   })
 })
 
