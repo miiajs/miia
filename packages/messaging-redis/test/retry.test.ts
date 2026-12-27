@@ -893,7 +893,7 @@ d('RedisStreamsTransport retry', () => {
       )
 
       await waitFor(() => entered, 'the reclaimed handler that never returns')
-      // Housekeeping is single-flight for the whole transport, so an unbounded wait here starves every other pair.
+      // Each pair has a sweep of its own, so the slot this handler never gives back is missing here only.
       await waitFor(() => delivered.length === 1, "the other subscription's abandoned entry to be redelivered")
       expect(delivered[0]?.payload).toEqual({ n: 2 })
     } finally {

@@ -11,13 +11,19 @@
  *
  * KEYS[1] = main stream topic
  * ARGV[1] = consumer group, ARGV[2] = entry id, ARGV[3] = consumer that must still own it, ARGV[4] = idle ms
+ * ARGV[5] = delivery count to set, for an entry that was read and never run; left as it is when absent
  * Returns 1 when parked, 0 when the entry is no longer pending, -1 when another consumer owns it now.
  */
 export const PARK_RETRY_SCRIPT = `
 local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
 if #pending == 0 then return 0 end
 if pending[1][2] ~= ARGV[3] then return -1 end
-redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[3], 0, ARGV[2], 'IDLE', ARGV[4], 'JUSTID')
+local claim = {'XCLAIM', KEYS[1], ARGV[1], ARGV[3], 0, ARGV[2], 'IDLE', ARGV[4], 'JUSTID'}
+if ARGV[5] then
+  claim[#claim + 1] = 'RETRYCOUNT'
+  claim[#claim + 1] = ARGV[5]
+end
+redis.call(unpack(claim))
 return 1
 `
 

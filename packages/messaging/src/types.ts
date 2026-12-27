@@ -73,7 +73,10 @@ export interface SubscribeOptions {
   /** Consumer group: replicas in one group split the messages, different groups each get a copy. */
   group?: string
 
-  /** How many messages one subscription may process in parallel: the read count in batch mode, lanes in sliding. */
+  /**
+   * How many messages one subscription may process in parallel, new and redelivered together: the read count in batch
+   * mode, lanes in sliding.
+   */
   concurrency?: number
 
   /** Resolved dispatch mode (`@On({ mode })` > bus default > `transport.defaultMode`), always in `supportedModes`. */

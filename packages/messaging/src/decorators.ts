@@ -17,7 +17,10 @@ export interface OnOptions {
    * `transport.supportsCompetingConsumers === true`.
    */
   group?: string
-  /** Per-handler subscription concurrency: messages read at once in batch mode, lanes in sliding mode. */
+  /**
+   * How many messages this handler runs at once in one process, redeliveries included. In batch mode also how many
+   * are read at once, in sliding mode the number of lanes.
+   */
   concurrency?: number
   /**
    * Target bus name when multiple `MessagingModule.configure(opts, { name })` are

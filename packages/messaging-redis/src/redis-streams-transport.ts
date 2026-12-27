@@ -125,7 +125,6 @@ interface ActiveSub {
   topic: string
   group: string
   mode: DispatchMode
-  concurrency: number
   /** Group name carries a per-process suffix: recreated at `$`, destroyed on shutdown through `broadcastGroups`. */
   isBroadcast: boolean
   /** The owner a broadcast group's name ends in: its liveness key and orphan cleanup. Unset when the name has none. */
@@ -135,6 +134,81 @@ interface ActiveSub {
   handler: (envelope: MessageEnvelope) => Promise<HandlerResult>
   abort: AbortController
   lanes: SubLane[]
+  /** What `concurrency` allows at once, the lanes' deliveries and the sweep's redeliveries together. */
+  slots: Slots
+}
+
+/**
+ * `concurrency` of one subscription, shared by its lanes and the sweep. A slot given back goes to a waiting redelivery
+ * first: it is the older message. A lane reads no more entries than there are free slots no other lane is reading for,
+ * so an entry is put back only when a redelivery took its slot during the read.
+ */
+export class Slots {
+  private reading = 0
+  private readonly takers = new Set<(done: boolean) => void>()
+  private readonly readers = new Set<(done: boolean) => void>()
+
+  constructor(private free: number) {}
+
+  tryTake(): boolean {
+    if (this.free === 0) return false
+    this.free--
+    return true
+  }
+
+  /** Resolves with a slot, or to false once `signal` aborts. */
+  async take(signal: AbortSignal): Promise<boolean> {
+    return !signal.aborted && (this.tryTake() || this.wait(this.takers, signal))
+  }
+
+  give(): void {
+    const [next] = this.takers
+    if (next) return next(true)
+    this.free++
+    this.wakeReaders()
+  }
+
+  /** Waits until at least one entry may be read and resolves with how many, up to `max`; 0 once `signal` aborts. */
+  async startRead(max: number, signal: AbortSignal): Promise<number> {
+    while (!signal.aborted) {
+      const count = Math.min(max, this.free - this.reading)
+      if (count > 0) {
+        this.reading += count
+        return count
+      }
+      await this.wait(this.readers, signal)
+    }
+    return 0
+  }
+
+  /**
+   * Turns what a read reserved into slots for the entries it brought and returns how many got one. One step: a lane
+   * woken in between would read for the slot this one is about to take.
+   */
+  endRead(reserved: number, entries: number): number {
+    this.reading -= reserved
+    const taken = Math.min(entries, this.free)
+    this.free -= taken
+    this.wakeReaders()
+    return taken
+  }
+
+  private wakeReaders(): void {
+    for (const reader of [...this.readers]) reader(true)
+  }
+
+  private wait(queue: Set<(done: boolean) => void>, signal: AbortSignal): Promise<boolean> {
+    return new Promise((resolve) => {
+      const settle = (done: boolean) => {
+        signal.removeEventListener('abort', onAbort)
+        queue.delete(settle)
+        resolve(done)
+      }
+      const onAbort = () => settle(false)
+      signal.addEventListener('abort', onAbort, { once: true })
+      queue.add(settle)
+    })
+  }
 }
 
 type StreamReadResult = Array<[string, Array<[string, string[]]>]>
@@ -187,7 +261,14 @@ function resolveRetention(value: Partial<RetentionConfig> | undefined): Retentio
 // Signatures for the Lua commands registered via ioredis defineCommand().
 // TS doesn't learn those dynamically, so we keep them as a narrow cast target.
 interface LuaCommands {
-  parkRetry(streamKey: string, group: string, entryId: string, consumer: string, idleMs: number): Promise<number>
+  parkRetry(
+    streamKey: string,
+    group: string,
+    entryId: string,
+    consumer: string,
+    idleMs: number,
+    deliveries?: number,
+  ): Promise<number>
   moveToDlq(streamKey: string, dlqKey: string, group: string, entryId: string, envelopeJson: string): Promise<number>
   applyRetention(streamKey: string, keepMs: number, deadLetters: 0 | 1, ...groups: string[]): Promise<number>
 }
@@ -203,7 +284,7 @@ interface LuaCommands {
  *   on the delivery that returned it, with no retry.
  * - **Housekeeping**, every `retryIntervalMs` per (topic, group): `XPENDING ... IDLE <horizon>`, then claim and
  *   redeliver. A retry whose backoff elapsed and an entry whose consumer died are the same thing here, so crash
- *   recovery needs no branch of its own. The pass ends with `retention`, which trims every entry all groups on the
+ *   recovery needs no branch of its own. Each pass also applies `retention`, which trims every entry all groups on the
  *   stream are done with.
  * - **Heartbeat**, every `horizon / 2`: `XCLAIM ... IDLE 0 JUSTID` over the entries this process is still handling, so
  *   a slow handler does not have to fit inside the horizon. Same stalled-job caveat as BullMQ's `lockRenewTime` - a
@@ -230,8 +311,8 @@ export class RedisStreamsTransport implements MessageTransport {
   private subs: ActiveSub[] = []
   private retryTimer?: ReturnType<typeof setInterval>
   private heartbeatTimer?: ReturnType<typeof setInterval>
-  /** The housekeeping pass currently running, if any - passes never overlap. */
-  private retryPass?: Promise<void>
+  /** Running sweeps by (topic, group), and the retention pass under `''`. */
+  private housekeeping = new Map<string, Promise<void>>()
   /** The heartbeat currently in flight, if any. Never rejects. */
   private heartbeatTick?: Promise<void>
   private stopping = false
@@ -376,17 +457,7 @@ export class RedisStreamsTransport implements MessageTransport {
     // Before the timers, so an error that fails it leaves nothing running.
     await this.checkServerVersion()
     this.retryTimer = setInterval(() => {
-      // Skip rather than queue: overlapping passes would only contend on the same PEL window.
-      if (this.retryPass || this.stopping) return
-      const pass = this.runRetryPass()
-        .then(
-          () => this.reportSuccess('retry pass'),
-          (err) => this.reportFailure('retry pass', 'retry pass failed', String(err)),
-        )
-        .finally(() => {
-          if (this.retryPass === pass) this.retryPass = undefined
-        })
-      this.retryPass = pass
+      if (!this.stopping) void this.runRetryPass()
     }, this.retryIntervalMs)
     this.heartbeatTimer = setInterval(() => {
       if (this.heartbeatTick) return
@@ -453,7 +524,7 @@ export class RedisStreamsTransport implements MessageTransport {
 
     this.drainDeadline = Date.now() + this.drainTimeoutMs
     if (this.drainTimeoutMs > 0) {
-      if (this.retryPass && !(await this.awaitUntil(this.retryPass, this.drainDeadline))) {
+      if (!(await this.awaitUntil(Promise.all(this.housekeeping.values()), this.drainDeadline))) {
         this.logger.warn('Drain timeout: housekeeping pass still running')
       }
       await this.waitForDrain(this.drainDeadline)
@@ -905,13 +976,14 @@ export class RedisStreamsTransport implements MessageTransport {
       topic,
       group,
       mode,
-      concurrency,
       isBroadcast,
       aliveOwner,
       initialPosition,
       handler,
       abort,
       lanes,
+      // Rounded up, as the lanes are.
+      slots: new Slots(Math.max(1, Math.ceil(concurrency))),
     }
     this.subs.push(sub)
     for (const [i, lane] of lanes.entries()) {
@@ -953,28 +1025,37 @@ export class RedisStreamsTransport implements MessageTransport {
   private async runConsumerLoop(sub: ActiveSub, lane: SubLane, perLaneCount: number, laneIndex: number): Promise<void> {
     while (!sub.abort.signal.aborted) {
       try {
-        const result = (await lane.client.xreadgroup(
+        const count = await sub.slots.startRead(perLaneCount, sub.abort.signal)
+        if (count === 0) break
+        const read = lane.client.xreadgroup(
           'GROUP',
           sub.group,
           lane.consumer,
           'COUNT',
-          perLaneCount,
+          count,
           'BLOCK',
           this.blockMs,
           'STREAMS',
           sub.topic,
           '>',
-        )) as StreamReadResult | null
+        ) as Promise<StreamReadResult | null>
+        const result = await read.catch((err) => {
+          sub.slots.endRead(count, 0)
+          throw err
+        })
+        const messages = sub.abort.signal.aborted ? [] : (result?.[0]?.[1] ?? [])
+        const slots = sub.slots.endRead(count, messages.length)
         this.reportSuccess(`group ${sub.topic}/${sub.group}`)
+        if (messages.length === 0) continue
 
-        if (!result || sub.abort.signal.aborted) continue
-
-        const messages = result[0]?.[1] ?? []
         // Recorded before the handlers run: a lane that recovers the group meanwhile must not start below them.
-        if (messages.length > 0) this.noteRead(sub.topic, sub.group, messages[messages.length - 1]![0])
+        this.noteRead(sub.topic, sub.group, messages[messages.length - 1]![0])
         // `>` only yields entries never delivered to this group, so the delivery count is 1 and so is the attempt.
         await Promise.allSettled(
-          messages.map((msg) => this.trackDelivery(this.processMessage(sub, msg, lane.consumer, 1))),
+          messages.map((msg, i) => {
+            if (i >= slots) return this.trackDelivery(this.putBack(sub, msg[0], lane.consumer))
+            return this.trackDelivery(this.processMessage(sub, msg, lane.consumer, 1)).finally(() => sub.slots.give())
+          }),
         )
       } catch (err) {
         if (sub.abort.signal.aborted) break
@@ -1002,6 +1083,14 @@ export class RedisStreamsTransport implements MessageTransport {
     }
   }
 
+  /**
+   * A redelivery took the slot while this lane was blocked reading. The entry is due at once and has no delivery on its
+   * count, so the next sweep with a free slot - on any replica - runs it as attempt 1.
+   */
+  private async putBack(sub: ActiveSub, id: string, consumer: string): Promise<void> {
+    await this.lua.parkRetry(sub.topic, sub.group, id, consumer, this.horizonMs, 0)
+  }
+
   private abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
     return new Promise((resolve) => {
       if (signal.aborted) return resolve()
@@ -1020,7 +1109,7 @@ export class RedisStreamsTransport implements MessageTransport {
 
   /**
    * Register a delivery so `onShutdown()` drains it - housekeeping redeliveries included, they are the ones this
-   * design adds. The returned promise never rejects, so callers can `race` it safely.
+   * design adds. The returned promise never rejects.
    */
   private trackDelivery(work: Promise<void>): Promise<void> {
     const tracked = work.catch((err) => {
@@ -1183,38 +1272,42 @@ export class RedisStreamsTransport implements MessageTransport {
     await this.lua.moveToDlq(sub.topic, dlqTopic(sub.topic), sub.group, id, dlqEnvelope)
   }
 
-  /** One housekeeping pass: a PEL sweep per subscribed (topic, group) pair, then retention. */
+  /**
+   * One housekeeping pass: a PEL sweep per subscribed (topic, group) pair, and retention. Each is single-flight on its
+   * own: a sweep waits for a free slot as long as it takes, and holds up nothing but itself.
+   */
   private async runRetryPass(): Promise<void> {
-    const deadline = Date.now() + this.retryIntervalMs
-    // `unsubscribe()` splices the live array, so iterate a snapshot. Pairs are deduplicated: two subscriptions on one
-    // (topic, group) are competing consumers, and a single sweep serves both.
-    const pairs = new Map<string, Map<string, ActiveSub>>()
-    for (const sub of [...this.subs]) {
-      let byGroup = pairs.get(sub.topic)
-      if (!byGroup) {
-        byGroup = new Map()
-        pairs.set(sub.topic, byGroup)
-      }
-      if (!byGroup.has(sub.group)) byGroup.set(sub.group, sub)
+    // Two subscriptions on one (topic, group) are competing consumers, and a single sweep serves both.
+    const pairs = new Map<string, ActiveSub>()
+    for (const sub of this.subs) {
+      const pair = `${sub.topic}\0${sub.group}`
+      if (!pairs.has(pair)) pairs.set(pair, sub)
     }
-
-    for (const [topic, byGroup] of pairs) {
-      if (this.stopping) return
-      for (const sub of byGroup.values()) {
-        if (this.stopping || sub.abort.signal.aborted) continue
-        await this.sweepPending(sub).then(
-          () => this.reportSuccess(`retry sweep ${topic}/${sub.group}`),
-          (err) =>
-            this.reportFailure(
-              `retry sweep ${topic}/${sub.group}`,
-              `retry sweep failed for ${topic}/${sub.group}`,
-              String(err),
-            ),
+    const started = [...pairs].map(([pair, sub]) =>
+      this.singleFlight(pair, () => {
+        const name = `${sub.topic}/${sub.group}`
+        return this.sweepPending(sub).then(
+          () => this.reportSuccess(`retry sweep ${name}`),
+          (err) => this.reportFailure(`retry sweep ${name}`, `retry sweep failed for ${name}`, String(err)),
         )
-      }
-    }
+      }),
+    )
+    started.push(
+      this.singleFlight('', () =>
+        this.applyRetention(Date.now() + this.retryIntervalMs).catch((err) =>
+          this.reportFailure('retention', 'retention failed', String(err)),
+        ),
+      ),
+    )
+    await Promise.all(started)
+  }
 
-    await this.applyRetention(deadline)
+  /** Not started again while it runs, nor awaited: a sweep waiting on a hung handler must not collect a promise a tick. */
+  private singleFlight(key: string, run: () => Promise<void>): Promise<void> | undefined {
+    if (this.housekeeping.has(key)) return
+    const work = run().finally(() => this.housekeeping.delete(key))
+    this.housekeeping.set(key, work)
+    return work
   }
 
   /**
@@ -1264,53 +1357,56 @@ export class RedisStreamsTransport implements MessageTransport {
 
   /** Redeliver everything in this group's PEL idle past the horizon: elapsed backoffs and dead consumers alike. */
   private async sweepPending(sub: ActiveSub): Promise<void> {
-    const { topic, group } = sub
+    const { topic, group, slots, abort } = sub
     const consumer = `${this.consumerName}:retry`
-    const limit = Math.max(1, sub.concurrency)
-    const running = new Set<Promise<void>>()
-    // A sweep never outlives the gap to the next pass; what it does not get through this time, the next one picks up.
-    const deadline = Date.now() + this.retryIntervalMs
+    const gone = () => this.stopping || abort.signal.aborted
     // Exclusive `(<id>` cursor: entries we are still processing sit at the head of the PEL and would otherwise pin
     // every window to the same first page, hiding the abandoned entries behind them.
     let cursor = '-'
+    let slot = false
+    try {
+      sweep: while (!gone()) {
+        const window = (await this.client.xpending(topic, group, 'IDLE', this.horizonMs, cursor, '+', PENDING_PAGE)) as
+          | PendingEntry[]
+          | null
+        if (!window || window.length === 0) return
+        cursor = `(${window[window.length - 1]![0]}`
 
-    while (!this.stopping && !sub.abort.signal.aborted) {
-      const window = (await this.client.xpending(topic, group, 'IDLE', this.horizonMs, cursor, '+', PENDING_PAGE)) as
-        | PendingEntry[]
-        | null
-      if (!window || window.length === 0) return
-      cursor = `(${window[window.length - 1]![0]}`
+        for (const [id, , , deliveryCount] of window) {
+          if (gone()) return
+          if (this.isInFlight(topic, group, id)) continue
 
-      for (const [id, , , deliveryCount] of window) {
-        if (this.stopping || sub.abort.signal.aborted) return
-        if (this.isInFlight(topic, group, id)) continue
+          // Exhaustion check 2 of 2, and it must happen BEFORE the claim, or a poison message that killed the process
+          // gets one attempt more than `maxAttempts`. The count is post-claim, so `>= maxAttempts` means the handler
+          // has already run that many times.
+          if (deliveryCount >= this.retry.maxAttempts) {
+            await this.exhaustAbandoned(sub, id, consumer, deliveryCount)
+            continue
+          }
 
-        // Exhaustion check 2 of 2, and it must happen BEFORE the claim, or a poison message that killed the process
-        // gets one attempt more than `maxAttempts`. The count is post-claim, so `>= maxAttempts` means the handler
-        // has already run that many times.
-        if (deliveryCount >= this.retry.maxAttempts) {
-          await this.exhaustAbandoned(sub, id, consumer, deliveryCount)
-          continue
+          // A slot before the claim: an entry that cannot run here yet stays due for the other replicas. The window is
+          // stale after a wait - one of them may have run the entry, an older one may be due again - so start over.
+          if (!slot && !slots.tryTake()) {
+            slot = await slots.take(abort.signal)
+            cursor = '-'
+            continue sweep
+          }
+          slot = true
+          const claimed = await this.claim(topic, group, consumer, id)
+          if (!claimed) continue
+
+          // INVARIANT: `XCLAIM` bumps the delivery count by exactly 1 and post-claim count == handler invocations, so
+          // this delivery's attempt is the pre-claim `deliveryCount + 1`.
+          slot = false
+          void this.trackDelivery(this.processMessage(sub, claimed, consumer, deliveryCount + 1)).finally(() =>
+            slots.give(),
+          )
         }
 
-        const claimed = await this.claim(topic, group, consumer, id)
-        if (!claimed) continue
-
-        // INVARIANT: `XCLAIM` bumps the delivery count by exactly 1 and post-claim count == handler invocations, so
-        // this delivery's attempt is the pre-claim `deliveryCount + 1`.
-        const delivery = this.trackDelivery(this.processMessage(sub, claimed, consumer, deliveryCount + 1))
-        running.add(delivery)
-        void delivery.finally(() => running.delete(delivery))
-        // Cap redeliveries at the subscription's concurrency: 50 abandoned entries must not run 50 handlers at once.
-        if (running.size >= limit && !(await this.awaitUntil(Promise.race(running), deadline))) {
-          // Passes are single-flight for the whole transport, so waiting out a handler that never settles would
-          // starve every other pair. Leave it running - it stays in-flight, so the next pass skips it and moves on.
-          this.logger.warn(`Retry pass gave up waiting on redeliveries for ${topic}/${group}`)
-          return
-        }
+        if (window.length < PENDING_PAGE) return
       }
-
-      if (window.length < PENDING_PAGE) return
+    } finally {
+      if (slot) slots.give()
     }
   }
 
