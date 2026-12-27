@@ -314,20 +314,24 @@ describe('the keep-alive timeout of a connection whose body got through after th
     return { socket, conn }
   }
 
-  it('the idle connection is closed once the keep-alive timeout runs out', { timeout: 5000 }, async () => {
-    const { port } = await start(slow, { maxBodySize: 10_000_000 })
-    const { socket, conn } = await lateBody(port)
-    try {
-      socket.write(piece('declared length', 500_000))
-      const through = Date.now()
-      await sleep(300)
-      assert.ok(!conn.closed(), 'the connection was closed right after the body')
-      while (!conn.closed() && Date.now() - through < WINDOW + 1500) await sleep(10)
-      assert.ok(conn.closed(), `the server still held the idle connection ${WINDOW + 1500} ms after the body`)
-    } finally {
-      socket.destroy()
-    }
-  })
+  for (const idleTimeout of [false, 60_000] as const) {
+    it(`the idle connection is closed once the keep-alive timeout runs out, with idleTimeout ${idleTimeout}`, {
+      timeout: 5000,
+    }, async () => {
+      const { port } = await start(slow, { maxBodySize: 10_000_000, idleTimeout })
+      const { socket, conn } = await lateBody(port)
+      try {
+        socket.write(piece('declared length', 500_000))
+        const through = Date.now()
+        await sleep(300)
+        assert.ok(!conn.closed(), 'the connection was closed right after the body')
+        while (!conn.closed() && Date.now() - through < WINDOW + 1500) await sleep(10)
+        assert.ok(conn.closed(), `the server still held the idle connection ${WINDOW + 1500} ms after the body`)
+      } finally {
+        socket.destroy()
+      }
+    })
+  }
 
   for (const together of [false, true]) {
     it(`a next request slower than the timeout is answered, sent ${together ? 'right behind' : 'after'} the body`, {

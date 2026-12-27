@@ -862,16 +862,19 @@ function drainIncoming(incoming: IncomingMessage): void {
 
 /**
  * Node 20 and 22 clear a connection's keep-alive timer on body bytes that come after the response and do not set it
- * again, so a body drained that late would leave its connection open until the client closes it, holding
- * `server.close()`. A timer of the same length (keepAliveTimeout and the second Node adds) takes its place and destroys
- * the connection unless a byte came in since. None is set while Node's own is armed (Node 26 keeps it) or a response
- * is pending (a request right behind the body), nor where `_httpMessage` is not there to tell.
+ * again: they put `server.timeout` (`idleTimeout`, 0 for none) back on the socket. So a body drained that late would
+ * leave its connection open for that long, or until the client closes it, holding `server.close()`. A timer of the
+ * same length (keepAliveTimeout and the second Node adds) takes its place and destroys the connection unless a byte
+ * came in since. None is set while Node's own is armed (Node 26 keeps it) or a response is pending (a request right
+ * behind the body), nor where `_httpMessage` is not there to tell.
  */
 function keepAliveAfterDrain(
-  socket: Socket & { server?: { keepAliveTimeout?: number }; _httpMessage?: unknown },
+  socket: Socket & { server?: { keepAliveTimeout?: number; timeout?: number }; _httpMessage?: unknown },
 ): void {
-  const keepAlive = socket.server?.keepAliveTimeout
-  if (!keepAlive || socket.timeout || !('_httpMessage' in socket) || socket._httpMessage !== null) return
+  const server = socket.server
+  const keepAlive = server?.keepAliveTimeout
+  if (!keepAlive || !('_httpMessage' in socket) || socket._httpMessage !== null) return
+  if (socket.timeout && socket.timeout !== server.timeout) return
   const read = socket.bytesRead
   setTimeout(() => {
     if (!socket.destroyed && socket.bytesRead === read && socket._httpMessage === null) socket.destroy()
@@ -905,6 +908,11 @@ export interface ServeOptions {
    *  the adapter still answers past that one. Miia passes its ceiling automatically via
    *  `app.listen(port, serve)`. @default false (the adapter answers) */
   fetchBodyLimit?: number | false
+  /** How long a connection may stay silent - no byte either way - before it is closed, in
+   *  milliseconds, also while the handler works: `http.Server.timeout`. `false` is no limit.
+   *  Miia passes `server.idleTimeout` automatically via `app.listen(port, serve)`.
+   *  @default false */
+  idleTimeout?: number | false
   /** Logger for unhandled handler errors. Defaults to `console`. Miia passes its internal logger automatically when used via `app.listen(port, hostname, serve)`. */
   logger?: LoggerLike
   /** Called once the server listens, with the Response class this adapter sends fastest.
@@ -924,6 +932,7 @@ export function serve(options: ServeOptions): Promise<ServerHandle> {
     bufferThreshold = DEFAULT_BUFFER_THRESHOLD,
     maxBodySize = DEFAULT_MAX_BODY_SIZE,
     fetchBodyLimit = false,
+    idleTimeout = false,
     logger = console,
     setResponseClass,
   } = options
@@ -932,6 +941,9 @@ export function serve(options: ServeOptions): Promise<ServerHandle> {
     const httpServer = createServer(
       createListener(handler, port, hostname, bufferThreshold, logger, maxBodySize, fetchBodyLimit),
     )
+    // A negative one would throw out of Node's own connection listener
+    if (typeof idleTimeout === 'number' && idleTimeout > 0 && Number.isFinite(idleTimeout))
+      httpServer.timeout = idleTimeout
 
     httpServer.once('error', reject)
     httpServer.listen(port, hostname, () => {

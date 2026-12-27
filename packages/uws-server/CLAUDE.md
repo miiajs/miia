@@ -26,3 +26,7 @@ A declared `Content-Length` counts only as digits (`/^\d{1,15}$/`), as on node-s
 ## Body limit
 
 A request over the cap that goes on to `fetch` never takes the buffer path, which counts nothing, and its `_bodyLimit` slot starts at `maxBodySize`. How core moves the slot per route, and how this adapter applies it: Body size limits in `packages/core/CLAUDE.md`.
+
+## `idleTimeout`
+
+uWebSockets.js has no such setting for HTTP, so a finite number only logs a warning at `serve()`, through the `warn` of the `logger` (optional in `LoggerLike`). uWS by itself never cuts a working handler and closes an idle connection after about 10-12 s.

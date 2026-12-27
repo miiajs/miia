@@ -227,6 +227,12 @@ export interface ListenInfo {
    */
   fetchBodyLimit?: number | false
   /**
+   * `MiiaOptions.server.idleTimeout`: how long a connection may stay silent before the server closes it, in
+   * milliseconds, `false` for no limit, undefined when it is not set. An adapter whose server has no such setting logs
+   * a warning about a number.
+   */
+  idleTimeout?: number | false
+  /**
    * Called by an adapter once it listens, with the Response class its writer sends fastest. The `fetch` of this
    * `listen()` then builds core's own responses with it: a returned value, `ctx.res`, a 404, an error. A Response the
    * handler builds itself goes out as it is. An adapter that sends every Response alike does not call it.

@@ -475,6 +475,7 @@ export { LightResponse }
 
 interface LoggerLike {
   error(message: string, trace?: string, context?: string): void
+  warn?(message: string, context?: string): void
 }
 
 export interface ServeOptions {
@@ -501,7 +502,11 @@ export interface ServeOptions {
    *  the adapter still answers past that one. Miia passes its ceiling automatically via
    *  `app.listen(port, serve)`. @default false (the adapter answers) */
   fetchBodyLimit?: number | false
-  /** Logger for unhandled handler errors. Defaults to `console`. Miia passes its internal logger automatically when used via `app.listen(port, hostname, serve)`. */
+  /** No effect: uWebSockets.js has no idle timeout to set for HTTP, and never cuts a handler
+   *  that works. A number logs a warning. Here because Miia passes `server.idleTimeout` via
+   *  `app.listen(port, serve)`. */
+  idleTimeout?: number | false
+  /** Logger for unhandled handler errors and warnings. Defaults to `console`. Miia passes its internal logger automatically when used via `app.listen(port, hostname, serve)`. */
   logger?: LoggerLike
   /** Called once the server listens, with the Response class this adapter sends fastest.
    *  `app.listen(port, serve)` passes it; there is no need to set it by hand. */
@@ -516,11 +521,16 @@ export const serve = async ({
   bodyHighWaterMark = DEFAULT_BODY_HIGH_WATER_MARK,
   maxBodySize = DEFAULT_MAX_BODY_SIZE,
   fetchBodyLimit = false,
+  idleTimeout = false,
   logger = console,
   setResponseClass,
 }: ServeOptions): Promise<{ close(): Promise<void> }> => {
   if (!Number.isInteger(bodyHighWaterMark) || bodyHighWaterMark < 1) {
     throw new TypeError(`[uws-server] bodyHighWaterMark must be an integer >= 1, got ${bodyHighWaterMark}`)
+  }
+
+  if (Number.isFinite(idleTimeout)) {
+    logger.warn?.('idleTimeout has no effect: uWebSockets.js has no such setting for HTTP', 'UwsServer')
   }
 
   // The handler answers a declared length over the cap, unless the cap is below its own limit: it would take the body

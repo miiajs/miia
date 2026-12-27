@@ -72,6 +72,8 @@ export interface MiiaOptions {
    * @default 5_000
    */
   shutdownTimeout?: number | false
+  /** Settings of the server `listen()` starts. Not every server has each of them, see `ServerOptions`. */
+  server?: ServerOptions
   /**
    * Maximum request body size in bytes for non-GET/HEAD requests. Per-route
    * `@BodyLimit()` overrides this (method > class > this option). `false`
@@ -121,6 +123,20 @@ export interface MiiaOptions {
   globalPrefix?: string
 }
 
+export interface ServerOptions {
+  /**
+   * How long a connection may stay silent - no byte either way - before the server closes it, in milliseconds, also
+   * while a handler works: an event stream has to send something more often than that. A number above 0, `Infinity` or
+   * `false` (no limit).
+   * - Bun: up to 255_000, a longer one makes `listen()` reject; whole seconds, rounded up, and Bun 1.4 may cut 4
+   *   seconds early, so not under 10_000. Not set: 255_000
+   * - `@miiajs/node-server`: any. Not set: no limit
+   * - Deno and `@miiajs/uws-server` have no such setting: a number logs a warning and changes nothing
+   * Details: /docs/core-concepts/app-lifecycle
+   */
+  idleTimeout?: number | false
+}
+
 const JSON_RESPONSE_INIT = Object.freeze({
   status: 200,
   headers: Object.freeze({ 'Content-Type': 'application/json' }),
@@ -130,6 +146,8 @@ const ERROR_HEADERS = Object.freeze({ 'content-type': 'application/json' })
 const NOT_FOUND_INIT = Object.freeze({ status: 404, headers: ERROR_HEADERS })
 const DONE = Promise.resolve()
 const DEFAULT_SHUTDOWN_TIMEOUT = 5_000
+// The longest Bun.serve takes, in seconds, and the default: its own, 10, cuts a handler that works longer
+const MAX_BUN_IDLE_TIMEOUT = 255
 // The longest delay setTimeout() keeps: a longer one fires at once
 const MAX_TIMER_DELAY = 2_147_483_647
 const IS_DENO = 'Deno' in globalThis
@@ -157,6 +175,8 @@ export class Miia {
   private shutdownHooksOption: boolean | NodeJS.Signals[]
   /** How long destroy() waits for the server to close, null for as long as it takes. */
   private shutdownTimeout: number | null
+  /** `server.idleTimeout` in milliseconds, false for no limit, undefined for what the server does by itself. */
+  private idleTimeout: number | false | undefined
   private shutdownHandlersRegistered = false
   private shutdownInProgress = false
   /** The shutdown in progress: a concurrent destroy() shares it. */
@@ -170,6 +190,7 @@ export class Miia {
   constructor(options?: MiiaOptions) {
     // Before the logger goes in: a throw here would leave it installed
     this.shutdownTimeout = shutdownTimeoutOf(options?.shutdownTimeout)
+    this.idleTimeout = idleTimeoutOf(options?.server?.idleTimeout)
     if (options?.logger != null) {
       const installed: LoggerService =
         options.logger === false
@@ -370,6 +391,7 @@ export class Miia {
           logger: this.logger,
           maxBodySize: ceiling,
           fetchBodyLimit: ceiling,
+          idleTimeout: this.idleTimeout,
           setResponseClass: (C) => {
             responseClass = C
           },
@@ -382,11 +404,15 @@ export class Miia {
           fetch: this.fetch,
           port,
           hostname,
+          idleTimeout: bunIdleTimeout(this.idleTimeout),
           // Core answers an oversized body: Bun would before any middleware, with an empty 413 or a reset
           maxRequestBodySize: Number.MAX_SAFE_INTEGER,
         })
         this.closeServer = () => server.stop()
       } else if ('Deno' in globalThis) {
+        if (typeof this.idleTimeout === 'number') {
+          this.logger.warn('server.idleTimeout has no effect on Deno: Deno.serve has no such setting')
+        }
         const server = globalThis.Deno.serve(
           {
             port,
@@ -1215,6 +1241,26 @@ function shutdownTimeoutOf(option: unknown): number | null {
     throw new TypeError(`[Miia] shutdownTimeout must be a number above 0, Infinity or false, got ${String(option)}`)
   }
   return option > MAX_TIMER_DELAY ? null : option
+}
+
+/** The `server.idleTimeout` option in milliseconds, false for no limit, undefined when it is not set. */
+function idleTimeoutOf(option: unknown): number | false | undefined {
+  if (option === undefined || option === false) return option
+  if (typeof option !== 'number' || !(option > 0)) {
+    throw new TypeError(`[Miia] server.idleTimeout must be a number above 0, Infinity or false, got ${String(option)}`)
+  }
+  return option > MAX_TIMER_DELAY ? false : option
+}
+
+/** `idleTimeout` as Bun.serve takes it: whole seconds, 0 for no limit. */
+function bunIdleTimeout(ms: number | false | undefined): number {
+  if (ms === undefined) return MAX_BUN_IDLE_TIMEOUT
+  if (ms === false) return 0
+  const seconds = Math.ceil(ms / 1000)
+  if (seconds > MAX_BUN_IDLE_TIMEOUT) {
+    throw new Error(`[Miia] server.idleTimeout is at most 255000 ms on Bun, got ${ms} - use false for no limit`)
+  }
+  return seconds
 }
 
 /** Normalize the `trustProxy` option into a lowercased trusted-header list, or `false`. */

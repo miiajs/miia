@@ -5,7 +5,7 @@ import './polyfill.js'
 
 // Application
 export { Miia, OVERRIDE_KIND, overrideProvider, overrideModule, isOverride, forwardRef } from './app/index.js'
-export type { MiiaOptions, OverrideDescriptor } from './app/index.js'
+export type { MiiaOptions, ServerOptions, OverrideDescriptor } from './app/index.js'
 
 // Logger
 export { LogLevel, Logger, ConsoleLogger } from './logger.js'
