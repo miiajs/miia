@@ -1004,19 +1004,25 @@ function createListener(
       }
 
       let closeListenerRegistered = false
+      const onClose = () => {
+        if (req._abortController && !req._abortController.signal.aborted) {
+          req._abortController.abort(nodeReq.errored ?? new Error('Client connection closed'))
+        }
+        if (req._bodyReject) {
+          req._bodyReject(new Error('Client connection closed'))
+          req._bodyReject = null
+        }
+        drainIncoming(nodeReq)
+      }
       const ensureCloseListener = () => {
         if (closeListenerRegistered) return
         closeListenerRegistered = true
-        nodeRes.on('close', () => {
-          if (req._abortController && !req._abortController.signal.aborted) {
-            req._abortController.abort(nodeReq.errored ?? new Error('Client connection closed'))
-          }
-          if (req._bodyReject) {
-            req._bodyReject(new Error('Client connection closed'))
-            req._bodyReject = null
-          }
-          drainIncoming(nodeReq)
-        })
+        nodeRes.on('close', onClose)
+      }
+      // `signal` read for the first time: the client may be gone already, and 'close' does not come twice
+      req._ensureCloseListener = () => {
+        ensureCloseListener()
+        if ((nodeRes.closed || nodeReq.socket.destroyed) && !nodeRes.writableFinished) onClose()
       }
 
       if (shouldBuffer) {
@@ -1064,8 +1070,6 @@ function createListener(
         // write here and the read there: core depends on the slot staying assignable between the two.
         if (maxBodySize !== false && (overCap || !(cl >= 0))) req._bodyLimit = maxBodySize
         ensureCloseListener()
-      } else {
-        req._ensureCloseListener = ensureCloseListener
       }
 
       const result = handler(req)

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'bun:test'
 import { once } from 'node:events'
 import * as http from 'node:http'
 import * as net from 'node:net'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { Miia, type RequestContext } from '@miiajs/core'
 import { LightResponse, serve, type ServerHandle } from '../src/index.js'
 
@@ -761,6 +762,108 @@ describe('node-server', () => {
       const body = JSON.parse(res.body)
       expect(body.statusCode).toBe(500)
       expect(body.message).toBe('Internal Server Error')
+    })
+  })
+
+  // ── Request signal ────────────────────────────────────────
+
+  describe('request signal', () => {
+    const get = 'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n'
+    const post = (headers: string, body: string) => `POST / HTTP/1.1\r\nHost: localhost\r\n${headers}\r\n\r\n${body}`
+
+    async function open(port: number): Promise<net.Socket> {
+      const socket = net.connect(port, '127.0.0.1')
+      await once(socket, 'connect')
+      return socket
+    }
+
+    /** Waits until the server has seen the connection of `req` close. */
+    async function closed(req: Request): Promise<void> {
+      while (!(req as any)._incoming.socket.destroyed) await sleep(5)
+    }
+
+    const requests: [name: string, text: string, readsBody: boolean][] = [
+      ['a GET', get, false],
+      ['a POST with a buffered body', post('Content-Length: 3', 'abc'), true],
+      ['a POST over bufferThreshold', post('Content-Length: 200000', 'x'.repeat(200_000)), true],
+      ['a chunked POST', post('Transfer-Encoding: chunked', '3\r\nabc\r\n0\r\n\r\n'), true],
+      ['a buffered upload left halfway', post('Content-Length: 300', 'abc'), false],
+      ['a streamed upload left halfway', post('Content-Length: 200000', 'abc'), false],
+      ['a chunked upload left halfway', post('Transfer-Encoding: chunked', '3\r\nabc\r\n'), false],
+    ]
+
+    for (const [name, text, readsBody] of requests) {
+      it(`${name}: read after the client has gone, it is aborted, and a wait it is given to ends`, async () => {
+        const port = nextPort++
+        const working = Promise.withResolvers<void>()
+        const seen = Promise.withResolvers<[aborted: boolean, wait: string]>()
+        server = await serve({
+          port,
+          fetch: async (req) => {
+            if (readsBody) await req.text()
+            working.resolve()
+            await closed(req)
+            const { signal } = req
+            const { aborted } = signal
+            seen.resolve([aborted, await sleep(1000, 'waited', { signal }).catch((error: Error) => error.name)])
+            return new Response('late')
+          },
+        })
+
+        const socket = await open(port)
+        socket.write(text)
+        await working.promise
+        socket.destroy()
+        expect(await seen.promise).toEqual([true, 'AbortError'])
+      })
+    }
+
+    it('read late with the client still there, it is not aborted until the client goes', async () => {
+      const port = nextPort++
+      const read = Promise.withResolvers<AbortSignal>()
+      server = await serve({
+        port,
+        fetch: async (req) => {
+          await sleep(50)
+          read.resolve(req.signal)
+          return new Promise<never>(() => {})
+        },
+      })
+
+      const socket = await open(port)
+      socket.write(get)
+      const signal = await read.promise
+      await sleep(50)
+      expect(signal.aborted).toBe(false)
+      const aborted = once(signal, 'abort')
+      socket.destroy()
+      await aborted
+    })
+
+    it('read after a response that went out whole, it is not aborted, nor when the connection closes', async () => {
+      const port = nextPort++
+      const received: Request[] = []
+      server = await serve({
+        port,
+        fetch: async (req) => {
+          received.push(req)
+          return new Response(`answer ${received.length}`)
+        },
+      })
+
+      const socket = await open(port)
+      let answers = ''
+      socket.on('data', (chunk: Buffer) => (answers += chunk.toString('latin1')))
+      socket.write(get)
+      while (!answers.includes('answer 1')) await sleep(5)
+      socket.write(post('Content-Length: 3', 'abc'))
+      while (!answers.includes('answer 2')) await sleep(5)
+      const { signal } = received[0]
+      expect(signal.aborted).toBe(false)
+      socket.destroy()
+      await closed(received[1])
+      expect(signal.aborted).toBe(false)
+      expect(received[1].signal.aborted).toBe(false)
     })
   })
 
