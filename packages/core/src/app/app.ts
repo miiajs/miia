@@ -167,7 +167,7 @@ export class Miia {
   private initialized = false
   private initPromise?: Promise<void>
   private compiledGlobalPipeline?: Pipeline
-  private closeServer?: () => void | Promise<void>
+  private closeServer?: (expired: AbortSignal) => void | Promise<void>
   private logger: Logger
   /** The global logger this app put in place of `previous`, handed back by destroy(). */
   private installedLogger?: { installed: LoggerService; previous: LoggerService }
@@ -408,7 +408,7 @@ export class Miia {
           // Core answers an oversized body: Bun would before any middleware, with an empty 413 or a reset
           maxRequestBodySize: Number.MAX_SAFE_INTEGER,
         })
-        this.closeServer = () => server.stop()
+        this.closeServer = (expired) => closeBunServer(server, expired)
       } else if ('Deno' in globalThis) {
         if (typeof this.idleTimeout === 'number') {
           this.logger.warn('server.idleTimeout has no effect on Deno: Deno.serve has no such setting')
@@ -493,8 +493,9 @@ export class Miia {
    * Closes the server, waiting at most `shutdownTimeout`: past it the shutdown goes on with connections still open. A
    * close that fails after that is no unhandled rejection, Promise.race() has a handler on it.
    */
-  private async closeWithin(closeServer: () => void | Promise<void>): Promise<void> {
-    const closing = Promise.resolve(closeServer())
+  private async closeWithin(closeServer: (expired: AbortSignal) => void | Promise<void>): Promise<void> {
+    const expiry = new AbortController()
+    const closing = Promise.resolve(closeServer(expiry.signal))
     const timeout = this.shutdownTimeout
     if (timeout === null) return closing
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -506,6 +507,7 @@ export class Miia {
     } finally {
       clearTimeout(timer)
     }
+    expiry.abort()
     this.logger.warn(`The server did not close within ${timeout} ms, shutting down with connections still open`)
   }
 
@@ -1153,6 +1155,26 @@ function dropValidators(res: ResponseBuilder): void {
   if (headers === null) return
   headers.delete('etag')
   headers.delete('last-modified')
+}
+
+const CLOSE_GRACE_MS = 500
+
+/**
+ * `stop()` waits for requests in flight, and also for a connection whose request was answered before its body was read:
+ * until its idle timeout. Once no request is left, such a connection gets a moment to take its answer and is closed.
+ */
+async function closeBunServer(server: ReturnType<typeof globalThis.Bun.serve>, expired: AbortSignal): Promise<void> {
+  let closed = false
+  const closing = server.stop().then(() => {
+    closed = true
+  })
+  for (let quiet = 0; !closed && !expired.aborted && quiet < CLOSE_GRACE_MS; ) {
+    await Promise.race([closing, new Promise((resolve) => setTimeout(resolve, 20))])
+    quiet = server.pendingRequests === 0 ? quiet + 20 : 0
+  }
+  if (closed) return
+  // Expired with an answer still on its way: it goes on, and the shutdown does not wait for it
+  await (server.pendingRequests === 0 ? server.stop(true) : closing)
 }
 
 /** Whether the handler or a middleware already gave the response a body - `_body` is private to ResponseBuilder. */

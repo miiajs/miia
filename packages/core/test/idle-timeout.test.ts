@@ -49,7 +49,8 @@ describe('server.idleTimeout', () => {
 describe.skipIf(!('Bun' in globalThis))("server.idleTimeout under core's own listen() on Bun", () => {
   /** What Bun.serve is given as its `idleTimeout`, in seconds; null when listen() rejects before it. */
   async function given(app: Miia): Promise<{ seconds: unknown; error?: unknown }> {
-    const serve = spyOn(Bun, 'serve').mockImplementation((() => ({ stop() {} })) as unknown as typeof Bun.serve)
+    const server = { pendingRequests: 0, async stop() {} }
+    const serve = spyOn(Bun, 'serve').mockImplementation((() => server) as unknown as typeof Bun.serve)
     try {
       const error = await app.listen(4040).then(
         () => undefined,

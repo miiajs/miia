@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it } from 'bun:test'
 import { spawn } from 'node:child_process'
-import { createServer } from 'node:net'
-import type { AddressInfo } from 'node:net'
+import { once } from 'node:events'
+import { connect, createServer } from 'node:net'
+import type { AddressInfo, Socket } from 'node:net'
 import { join } from 'node:path'
 import { TestApp } from '@miiajs/testing'
 import type { LoggerService, MiiaOptions } from '../src/index.js'
@@ -231,6 +232,19 @@ function eventStream(): ReadableStream<Uint8Array> {
   })
 }
 
+/** A body that ends `ms` after its first chunk. */
+function slowStream(ms: number): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder()
+  return new ReadableStream({
+    async start(controller) {
+      controller.enqueue(encoder.encode('start'))
+      await Bun.sleep(ms)
+      controller.enqueue(encoder.encode('end'))
+      controller.close()
+    },
+  })
+}
+
 /** An event stream the client keeps open, its first event read. */
 async function openStream(port: number): Promise<AbortController> {
   const aborter = new AbortController()
@@ -239,11 +253,39 @@ async function openStream(port: number): Promise<AbortController> {
   return aborter
 }
 
+interface RawClient {
+  socket: Socket
+  received: string
+  closed: Promise<unknown>
+}
+
+/** A connection on which `text` was sent, what comes back collected in `received`. */
+async function rawClient(port: number, text: string): Promise<RawClient> {
+  const socket = connect(port, '127.0.0.1')
+  const client: RawClient = { socket, received: '', closed: new Promise((resolve) => socket.once('close', resolve)) }
+  socket.on('data', (chunk) => (client.received += chunk))
+  // A reset, once the server closes a connection it has not read to the end
+  socket.on('error', () => {})
+  await once(socket, 'connect')
+  socket.write(text)
+  return client
+}
+
+const OVERSIZED = `POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${3 * 1024 * 1024}\r\n\r\n`
+
+/** More of the body once the request is answered: a connection that sent nothing since is an idle one to Bun. */
+async function sendMore({ socket }: RawClient): Promise<void> {
+  socket.write(Buffer.alloc(16 * 1024))
+  await Bun.sleep(10)
+}
+
 describe.skipIf(!('Bun' in globalThis))("shutdownTimeout - Bun.serve under core's own listen()", () => {
   const clients: AbortController[] = []
+  const sockets: Socket[] = []
 
   afterEach(() => {
     for (const client of clients.splice(0)) client.abort()
+    for (const socket of sockets.splice(0)) socket.destroy()
   })
 
   async function start(options: MiiaOptions): Promise<Run & { port: number }> {
@@ -251,9 +293,22 @@ describe.skipIf(!('Bun' in globalThis))("shutdownTimeout - Bun.serve under core'
     run.app.addRoute('GET', '/events', (ctx) => {
       ctx.res.header('Content-Type', 'text/event-stream').stream(eventStream())
     })
+    run.app.addRoute('GET', '/slow', (ctx) => {
+      ctx.res.stream(slowStream(650))
+    })
+    run.app.addRoute('POST', '/upload', () => ({ ok: true }))
     const port = await freePort()
     await run.app.listen(port, '127.0.0.1')
     return { ...run, port }
+  }
+
+  /** A client that has its 413 and stops halfway through the body it declared. */
+  async function refusedUpload(port: number): Promise<RawClient> {
+    const client = await rawClient(port, OVERSIZED)
+    sockets.push(client.socket)
+    while (!client.received.includes('"statusCode":413')) await Bun.sleep(1)
+    await sendMore(client)
+    return client
   }
 
   it('an open event stream: destroy() goes on after the timeout and runs the hooks', async () => {
@@ -285,6 +340,70 @@ describe.skipIf(!('Bun' in globalThis))("shutdownTimeout - Bun.serve under core'
     await destroying
     expect(events).toEqual(['onShutdown', 'onDestroy'])
     expect(warnings).toEqual([])
+  })
+
+  it('a refused upload left unread and half-sent headers do not hold the shutdown', async () => {
+    const { app, events, warnings, port } = await start({ shutdownTimeout: 3000 })
+    const refused = await refusedUpload(port)
+    const silent = await rawClient(port, 'GET /events HTTP/1.1\r\nHost: loc')
+    sockets.push(silent.socket)
+    await Bun.sleep(10)
+    const { ms, error } = await timed(app.destroy())
+    expect(error).toBeUndefined()
+    expect(ms).toBeLessThan(1500)
+    expect(events).toEqual(['onShutdown', 'onDestroy'])
+    expect(warnings).toEqual([])
+    await Promise.all([refused.closed, silent.closed])
+  })
+
+  it('a client still sending its body gets the 413', async () => {
+    const run = newApp({ shutdownTimeout: 3000 })
+    let answered!: () => void
+    const refused = new Promise<void>((resolve) => (answered = resolve))
+    run.app
+      .use(async (_ctx, next) => {
+        try {
+          await next()
+        } finally {
+          answered()
+        }
+      })
+      .addRoute('POST', '/upload', () => ({ ok: true }))
+    const port = await freePort()
+    await run.app.listen(port, '127.0.0.1')
+    const client = await rawClient(port, OVERSIZED)
+    sockets.push(client.socket)
+    client.socket.pause()
+    await refused
+    await sendMore(client)
+    const destroying = timed(run.app.destroy())
+    for (let i = 0; i < 10; i++) await sendMore(client)
+    client.socket.resume()
+    expect((await destroying).ms).toBeLessThan(1500)
+    await client.closed
+    expect(client.received).toStartWith('HTTP/1.1 413 ')
+    expect(run.warnings).toEqual([])
+  })
+
+  it('a response that takes longer than that wait goes out whole', async () => {
+    const { app, warnings, port } = await start({ shutdownTimeout: 3000 })
+    const res = await fetch(`http://127.0.0.1:${port}/slow`)
+    const [{ ms }, body] = await Promise.all([timed(app.destroy()), res.text()])
+    expect(body).toBe('startend')
+    expect(ms).toBeGreaterThanOrEqual(600)
+    expect(ms).toBeLessThan(2500)
+    expect(warnings).toEqual([])
+  })
+
+  it('a timeout shorter than that wait: a refused upload is closed once it is over', async () => {
+    const { app, events, warnings, port } = await start({ shutdownTimeout: 100 })
+    const { closed } = await refusedUpload(port)
+    const { ms } = await timed(app.destroy())
+    expect(ms).toBeGreaterThanOrEqual(95)
+    expect(ms).toBeLessThan(1000)
+    expect(events).toEqual(['onShutdown', 'onDestroy'])
+    expect(warnings).toHaveLength(1)
+    expect((await timed(closed)).ms).toBeLessThan(300)
   })
 })
 
