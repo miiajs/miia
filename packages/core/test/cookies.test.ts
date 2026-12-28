@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import type { RequestContext } from '@miiajs/core'
-import { Controller, Get, Module, parseCookieHeader, ResponseBuilder, serializeCookie } from '@miiajs/core'
+import { Controller, Get, Miia, Module, parseCookieHeader, ResponseBuilder, serializeCookie } from '@miiajs/core'
 import { TestApp } from '@miiajs/testing'
 
 describe('serializeCookie', () => {
@@ -174,6 +174,25 @@ describe('parseCookieHeader', () => {
     expect(parseCookieHeader('c="quoted value"')).toEqual({ c: 'quoted value' })
   })
 
+  it('strips spaces and tabs around a name and a value', () => {
+    expect(parseCookieHeader('a=1 ;\t b\t=\t2 ; c = "3" ')).toEqual({ a: '1', b: '2', c: '3' })
+    expect(parseCookieHeader(' =1; \t; a=\t ')).toEqual({ a: '' })
+  })
+
+  it('keeps any other white space, so a name with it is another cookie', () => {
+    for (const space of ['\u00a0', '\ufeff', '\u2003', '\u2028', '\u3000', '\v', '\f']) {
+      const header = `${space}__Host-id=evil; __Host-id${space}=evil; ${space} v ${space}= ${space}1${space} ; __Host-id=own`
+      const parsed = parseCookieHeader(header)
+      expect(parsed['__Host-id']).toBe('own')
+      expect(parsed).toEqual({
+        [`${space}__Host-id`]: 'evil',
+        [`__Host-id${space}`]: 'evil',
+        [`${space} v ${space}`]: `${space}1${space}`,
+        '__Host-id': 'own',
+      })
+    }
+  })
+
   it('skips malformed pairs without =', () => {
     expect(parseCookieHeader('a=1; garbage; b=2')).toEqual({ a: '1', b: '2' })
   })
@@ -283,6 +302,16 @@ describe('cookies integration via TestApp', () => {
     expect(seen).toBe('abc')
     expect(hasIt).toBe(true)
     await app.close()
+  })
+
+  it('does not read a cookie named with a no-break space as the one without it', async () => {
+    const app = new Miia({ logger: false }).addRoute('GET', '/', (ctx) => ctx.cookies.get('__Host-id') ?? 'none')
+    const get = async (cookie: string) => {
+      const res = await app.fetch(new Request('http://localhost/', { headers: { cookie } }))
+      return res.json()
+    }
+    expect(await get('\u00a0__Host-id=evil')).toBe('none')
+    expect(await get('\u00a0__Host-id=evil; __Host-id=own')).toBe('own')
   })
 
   it('does not leak Object.prototype members for absent cookies', async () => {

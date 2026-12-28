@@ -7,9 +7,6 @@ import { UsersService } from '../../users/users.service.js'
 export class JwtCookieAuth implements AuthProvider {
   private jwtService = inject(JwtService)
   private usersService = inject(UsersService)
-  // Roundtrip works because the JWT alphabet (base64url + '.') survives
-  // encodeURIComponent unchanged; fromCookie does not decode, so arbitrary
-  // values would not roundtrip here.
   private extract = fromCookie('access_token')
 
   async authenticate(ctx: RequestContext) {

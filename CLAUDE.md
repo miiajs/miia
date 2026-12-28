@@ -255,7 +255,7 @@ Semantics to remember:
 - **Writes:** `cookie()`/`set()` set `_modified` and `append` (multiple `Set-Cookie` headers survive the fast path, even on error responses).
 - **Secure/SameSite:** `sameSite: 'none'` auto-enables `Secure`; `secure: false` + `'none'` throws `TypeError`, as does `partitioned` without a resolved `Secure`.
 - **Raw Response:** a returned native `Response` goes out instead of `ctx.res` - set cookies on it manually. Only a body or a redirect a middleware writes to `ctx.res` after the handler returned replaces it, and then the cookies on `ctx.res` go out.
-- **Reads:** a write is NOT visible in the same request's `get()` (jar reflects only the incoming header). Parsing: auto-`decodeURIComponent` (raw fallback), first-wins on duplicates, null-proto cache for `get()`/`has()`, `getAll()` returns a plain-object snapshot.
+- **Reads:** a write is NOT visible in the same request's `get()` (jar reflects only the incoming header). Parsing: only space and tab are trimmed around a name and a value (`\xA0__Host-id` is not `__Host-id`), auto-`decodeURIComponent` (raw fallback), first-wins on duplicates, null-proto cache for `get()`/`has()`, `getAll()` returns a plain-object snapshot.
 - **Validation:** `TypeError` on invalid RFC 6265 name, header-injection chars in `path`/`domain`, non-finite `maxAge`, invalid `expires`, `sameSite`/`priority` outside their lists (lowercase literals only, checked with `typeof` and `Object.hasOwn`). `priority` is non-standard (Chromium); `partitioned` is CHIPS.
 
 ### Exceptions: HttpException hierarchy
@@ -276,7 +276,7 @@ Unhandled errors in handlers are caught, logged, and returned as 500. The log me
 
 `@miiajs/auth` ships primitives only. An `AuthProvider` is a plain `@Injectable()` class with `authenticate(ctx)` that returns the authenticated subject or throws an `HttpException`. `AuthGuard(Provider, ...more)` resolves the provider classes from the container when the guard is constructed and tries them in order: the first that resolves wins and its result goes to `ctx.user`. An `HttpException` moves on to the next provider (OR semantics), any other error is rethrown as a bug, and when all fail the last error is rethrown. For AND semantics stack guards: `@UseGuard(AuthGuard(JwtAuth), Roles('admin'))`. The guard declares `[GUARD_RESPONSES] = [401]` and is named `AuthGuard(JwtAuth, ...)` after its providers. No module declares it, so the providers must be visible from the module of every controller that uses it - usually a `global: true` `AuthModule` with `imports: [UsersModule]` and `exports: [JwtAuth]`. `ctx.user` is not on `RequestContext` - apps add it with a `declare module '@miiajs/core'` augmentation.
 
-Also exported: token extractors `fromHeader(header = 'authorization', scheme = 'Bearer')`, `fromCookie(name)`, `fromQuery(param)` (each returns a `TokenExtractor`, `(ctx) => string | null`) and `timingSafeEqual(a, b)`.
+Also exported: token extractors `fromHeader(header = 'authorization', scheme = 'Bearer')`, `fromCookie(name)`, `fromQuery(param)` (each returns a `TokenExtractor`, `(ctx) => string | null`; `fromCookie()` is `ctx.cookies.get(name)`, so the value is decoded, and an empty one is `null`) and `timingSafeEqual(a, b)`.
 
 **JWT** is a separate package, `@miiajs/jwt`: `JwtModule.configure()` with `secret` or `privateKey`/`publicKey`, `JwtService.sign()` / `verify()` via `jose`. A JWT provider is a few lines of app code (`fromHeader()` + `verify()`), not something the package ships.
 

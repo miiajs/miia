@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { Miia, type RequestContext } from '@miiajs/core'
+import { Miia, type RequestContext, serializeCookie } from '@miiajs/core'
 import { fromCookie, fromHeader, type TokenExtractor } from '../src/index.js'
 
 async function extract(extractor: TokenExtractor, headers: Record<string, string>): Promise<string | null> {
@@ -39,7 +39,7 @@ describe('fromHeader', () => {
 })
 
 describe('fromCookie', () => {
-  it('reads the raw value of the named cookie', async () => {
+  it('reads the value of the named cookie', async () => {
     expect(await extract(fromCookie('access_token'), { cookie: 'a=1; access_token=x.y.z; b=2' })).toBe('x.y.z')
     expect(await extract(fromCookie('access_token'), { cookie: 'a=1' })).toBeNull()
   })
@@ -51,5 +51,30 @@ describe('fromCookie', () => {
 
   it('does not match a cookie whose name ends with the name', async () => {
     expect(await extract(fromCookie('token'), { cookie: 'xtoken=1' })).toBeNull()
+  })
+
+  it('does not match a cookie named with white space other than a space and a tab', async () => {
+    const extractor = fromCookie('__Host-token')
+    expect(await extract(extractor, { cookie: '\u00a0__Host-token=evil' })).toBeNull()
+    expect(await extract(extractor, { cookie: 'a=1;\u00a0__Host-token=evil; __Host-token=own' })).toBe('own')
+    expect(await extract(extractor, { cookie: 'a=1;\t __Host-token = own ' })).toBe('own')
+  })
+
+  it('decodes the value and strips the quotes around it, as ctx.cookies.get() does', async () => {
+    expect(await extract(fromCookie('token'), { cookie: 'token=a%20b%3Dc' })).toBe('a b=c')
+    expect(await extract(fromCookie('token'), { cookie: 'token="quoted"' })).toBe('quoted')
+    expect(await extract(fromCookie('token'), { cookie: 'token=50%' })).toBe('50%')
+  })
+
+  it('reads back what ctx.res.cookie() wrote', async () => {
+    const token = 'a b;c,"d"=%41/é'
+    const [pair] = serializeCookie('token', token).split(';')
+    expect(await extract(fromCookie('token'), { cookie: pair })).toBe(token)
+  })
+
+  it('takes an empty value for a missing cookie', async () => {
+    expect(await extract(fromCookie('token'), { cookie: 'token=; a=1' })).toBeNull()
+    expect(await extract(fromCookie('token'), { cookie: 'token=""' })).toBeNull()
+    expect(await extract(fromCookie('token'), {})).toBeNull()
   })
 })

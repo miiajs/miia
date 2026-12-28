@@ -142,6 +142,19 @@ function safeDecode(value: string): string {
   }
 }
 
+/** `trim()` also takes U+00A0 and the like off, so a cookie named `\xA0__Host-id` would read as `__Host-id`. */
+function trimOws(text: string): string {
+  let start = 0
+  let end = text.length
+  while (start < end && isOws(text.charCodeAt(start))) start++
+  while (end > start && isOws(text.charCodeAt(end - 1))) end--
+  return text.slice(start, end)
+}
+
+function isOws(code: number): boolean {
+  return code === 0x20 || code === 0x09
+}
+
 /**
  * Parse a `Cookie` request header into a name -> value map. Values are
  * URI-decoded (falling back to the raw value on malformed input) and surrounding
@@ -159,10 +172,10 @@ export function parseCookieHeader(header: string): Record<string, string> {
     const eq = pair.indexOf('=')
     if (eq === -1) continue
 
-    const name = pair.slice(0, eq).trim()
+    const name = trimOws(pair.slice(0, eq))
     if (!name || name in out) continue // first-wins on duplicates
 
-    let value = pair.slice(eq + 1).trim()
+    let value = trimOws(pair.slice(eq + 1))
     if (value.length >= 2 && value.charCodeAt(0) === 0x22 && value.charCodeAt(value.length - 1) === 0x22) {
       value = value.slice(1, -1)
     }

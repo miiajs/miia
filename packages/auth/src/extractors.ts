@@ -14,16 +14,8 @@ export function fromHeader(header = 'authorization', scheme = 'Bearer'): TokenEx
   }
 }
 
-const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-
 export function fromCookie(name: string): TokenExtractor {
-  // The name is matched literally: `a.b` must not match `axb`
-  const pattern = new RegExp(`(?:^|;\\s*)${escapeRegExp(name)}=([^;]+)`)
-  return (ctx) => {
-    const cookie = ctx.req.headers.get('cookie')
-    if (!cookie) return null
-    return cookie.match(pattern)?.[1] ?? null
-  }
+  return (ctx) => ctx.cookies.get(name) || null
 }
 
 export function fromQuery(param: string): TokenExtractor {
