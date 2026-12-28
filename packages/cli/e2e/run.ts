@@ -262,8 +262,10 @@ async function interrupt(
   projectDir: string,
   log: string,
 ): Promise<void> {
-  // `exec`: a shell in the group would die of the SIGINT and hide the exit code
-  const { child, out, stop } = await launch(`exec ${runScriptCommand(scenario.pm, script)}`, projectDir, log)
+  // A shell in the group would die of the SIGINT and hide the exit code: `exec` replaces ours, and npm gets bash,
+  // which execs the script, where Debian's sh (dash) stays as its parent
+  const command = `exec env npm_config_script_shell=bash ${runScriptCommand(scenario.pm, script)}`
+  const { child, out, stop } = await launch(command, projectDir, log)
   try {
     let output = ''
     // Either signal: the SIGTERM `miia start` forwards can reach the app before the SIGINT
