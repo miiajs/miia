@@ -114,6 +114,76 @@ describe('cors() - Vary', () => {
   })
 })
 
+describe('two cors() on one request', () => {
+  const credentialed = (...origin: string[]) => cors({ origin, credentials: true })
+
+  function allowed(res: Response) {
+    return {
+      origin: res.headers.get('access-control-allow-origin'),
+      credentials: res.headers.get('access-control-allow-credentials'),
+    }
+  }
+
+  it('an open one after a credentialed one answers any origin, without credentials', async () => {
+    const res = await get(appWith(credentialed('https://a.com'), cors()), 'https://a.com')
+    expect(allowed(res)).toEqual({ origin: '*', credentials: null })
+  })
+
+  it('a credentialed one after an open one answers its origin with credentials', async () => {
+    const app = appWith(cors(), credentialed('https://a.com'))
+    expect(allowed(await get(app, 'https://a.com'))).toEqual({ origin: 'https://a.com', credentials: 'true' })
+    expect(allowed(await get(app, 'https://b.com'))).toEqual({ origin: '*', credentials: null })
+  })
+
+  it('two origin lists: the one that allows the origin decides, one that refuses changes nothing', async () => {
+    const app = appWith(
+      credentialed('https://a.com', 'https://c.com'),
+      cors({ origin: ['https://b.com', 'https://c.com'] }),
+    )
+    expect(allowed(await get(app, 'https://a.com'))).toEqual({ origin: 'https://a.com', credentials: 'true' })
+    expect(allowed(await get(app, 'https://b.com'))).toEqual({ origin: 'https://b.com', credentials: null })
+    expect(allowed(await get(app, 'https://c.com'))).toEqual({ origin: 'https://c.com', credentials: null })
+    expect(allowed(await get(app, 'https://evil.com'))).toEqual({ origin: null, credentials: null })
+  })
+
+  it('keeps the Access-Control-Expose-Headers of another middleware', async () => {
+    const expose: Middleware = async (ctx, next) => {
+      ctx.res.header('Access-Control-Expose-Headers', 'X-Request-Id')
+      await next()
+    }
+    const res = await get(appWith(credentialed('https://a.com'), expose, cors()), 'https://a.com')
+    expect(allowed(res)).toEqual({ origin: '*', credentials: null })
+    expect(res.headers.get('access-control-expose-headers')).toBe('X-Request-Id')
+  })
+
+  it('a preflight is answered by the first one that allows the origin', async () => {
+    const app = appWith(
+      cors({ origin: ['https://a.com'], credentials: true, methods: ['PUT'] }),
+      cors({ methods: ['GET'] }),
+    )
+    const preflight = (origin: string) => options(app, '/cors', { origin, 'access-control-request-method': 'PUT' })
+    const own = await preflight('https://a.com')
+    expect(own.status).toBe(204)
+    expect(allowed(own)).toEqual({ origin: 'https://a.com', credentials: 'true' })
+    expect(own.headers.get('access-control-allow-methods')).toBe('PUT')
+    const other = await preflight('https://b.com')
+    expect(other.status).toBe(204)
+    expect(allowed(other)).toEqual({ origin: '*', credentials: null })
+    expect(other.headers.get('access-control-allow-methods')).toBe('GET')
+  })
+
+  it('a preflight answered by an open one has no credentials another middleware allowed', async () => {
+    const allow: Middleware = async (ctx, next) => {
+      ctx.res.header('Access-Control-Allow-Credentials', 'true')
+      await next()
+    }
+    const headers = { origin: 'https://a.com', 'access-control-request-method': 'PUT' }
+    const res = await options(appWith(allow, cors()), '/cors', headers)
+    expect(res.status).toBe(204)
+    expect(allowed(res)).toEqual({ origin: '*', credentials: null })
+  })
+})
+
 describe('cors() - preflight', () => {
   const preflight = { origin: 'https://a.com', 'access-control-request-method': 'PUT' }
 

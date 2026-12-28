@@ -270,7 +270,7 @@ Unhandled errors in handlers are caught, logged, and returned as 500. The log me
 
 ### CORS: built-in middleware
 
-`cors(options?)` middleware in `@miiajs/core`. Options: `origin` (string/array/function), `methods`, `allowedHeaders`, `exposedHeaders`, `credentials`, `maxAge`. A preflight is an `OPTIONS` with both `Origin` and `Access-Control-Request-Method` (Fetch spec) and is answered with 204 before the router; any other `OPTIONS` goes on to its route (`@Options`, else 404) with the simple-request CORS headers. Any `origin` but `'*'` adds `Origin` to `Vary` on every response - refused or missing `Origin` included, so a CDN never hands a refusal to an allowed origin - appended to a `Vary` already set, never over it.
+`cors(options?)` middleware in `@miiajs/core`. Options: `origin` (string/array/function), `methods`, `allowedHeaders`, `exposedHeaders`, `credentials`, `maxAge`. A preflight is an `OPTIONS` with both `Origin` and `Access-Control-Request-Method` (Fetch spec) and is answered with 204 before the router; any other `OPTIONS` goes on to its route (`@Options`, else 404) with the simple-request CORS headers. Any `origin` but `'*'` adds `Origin` to `Vary` on every response - refused or missing `Origin` included, so a CDN never hands a refusal to an allowed origin - appended to a `Vary` already set, never over it. With several `cors()` on one request, one that allows the origin without `credentials` removes an `Access-Control-Allow-Credentials` set before it, one that refuses changes nothing, and `Access-Control-Expose-Headers` is left alone.
 
 ### Auth: AuthProvider + AuthGuard
 

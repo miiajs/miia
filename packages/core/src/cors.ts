@@ -64,6 +64,8 @@ export function cors(options: CorsOptions = {}): Middleware {
       return
     }
 
+    // Left by an outer cors() that allowed the origin under another rule: this one allows no credentials
+    if (!credentials) headersOf(ctx.res)?.delete('access-control-allow-credentials')
     ctx.res.header('Access-Control-Allow-Origin', allowOrigin)
 
     if (credentials) {
