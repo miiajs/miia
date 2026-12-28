@@ -763,6 +763,36 @@ describe('node-server', () => {
       expect(body.statusCode).toBe(500)
       expect(body.message).toBe('Internal Server Error')
     })
+
+    for (const [when, wait] of [
+      ['at once', 0],
+      ['after a while', 50],
+    ] as const) {
+      it(`breaks the connection when a response stream fails ${when}, before its first chunk`, async () => {
+        const port = nextPort++
+        const errors: string[] = []
+        server = await serve({
+          port,
+          logger: { error: (_message, trace) => errors.push(String(trace)) },
+          fetch: (req) => {
+            if (req.method === 'POST') return new Response('next')
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                async pull(controller) {
+                  if (wait > 0) await sleep(wait)
+                  controller.error(new Error('boom'))
+                },
+              }),
+            )
+          },
+        })
+
+        const answer = await request(`http://localhost:${port}/`).catch((error: NodeJS.ErrnoException) => error.code)
+        expect(answer).toBe('ECONNRESET')
+        expect(errors).toEqual([expect.stringContaining('boom')])
+        expect((await request(`http://localhost:${port}/`, { method: 'POST' })).body).toBe('next')
+      })
+    }
   })
 
   // ── Request signal ────────────────────────────────────────

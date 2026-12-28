@@ -689,6 +689,8 @@ function sendError(nodeRes: ServerResponse, error: unknown, logger: LoggerLike, 
   logger.error('Unhandled error', error instanceof Error ? (error.stack ?? error.message) : String(error), 'NodeServer')
   // A response under way, or one node:http refused to write, cannot be completed
   if (nodeRes.headersSent || failedWrite) {
+    // Bun 1.4 ends a response it is told to destroy before its first byte: the client would get an empty 200
+    nodeRes.socket?.destroy()
     nodeRes.destroy()
     return
   }

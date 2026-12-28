@@ -128,6 +128,15 @@ function failingAfterOneChunk(): ReadableStream<Uint8Array> {
   })
 }
 
+function failingBeforeAnyChunk(wait: number): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (wait > 0) await sleep(wait)
+      controller.error(new Error('boom'))
+    },
+  })
+}
+
 describe('a response the adapter cannot write', () => {
   const handlers: [string, ServeOptions['fetch']][] = [
     ['an async handler', serving(() => unwritable())],
@@ -206,32 +215,26 @@ describe('a response the adapter cannot write', () => {
     await assertNextServed(port)
   })
 
-  it('a body stream that fails before its first chunk: the connection closed without a complete response', {
-    timeout: 5000,
-  }, async () => {
-    const { port, errors } = await start(
-      serving(
-        () =>
-          new Response(
-            new ReadableStream<Uint8Array>({
-              pull(controller) {
-                controller.error(new Error('boom'))
-              },
-            }),
-          ),
-      ),
-    )
-    const { socket, conn } = await get(port)
-    try {
-      assert.ok(await conn.closedWithin(1000), `the connection was held: ${conn.received().slice(0, 200)}`)
-      assert.ok(!conn.received().endsWith('0\r\n\r\n'), 'the body went out as complete')
-      assert.equal(errors.length, 1)
-      assert.match(errors[0], /boom/)
-    } finally {
-      socket.destroy()
-    }
-    await assertNextServed(port)
-  })
+  for (const [when, wait] of [
+    ['at once', 0],
+    ['after a while', 50],
+  ] as const) {
+    it(`a body stream that fails ${when}, before its first chunk: the connection closed without an answer`, {
+      timeout: 5000,
+    }, async () => {
+      const { port, errors } = await start(serving(() => new Response(failingBeforeAnyChunk(wait))))
+      const { socket, conn } = await get(port)
+      try {
+        assert.ok(await conn.closedWithin(1000), `the connection was held: ${conn.received().slice(0, 200)}`)
+        assert.equal(conn.received(), '')
+        assert.equal(errors.length, 1)
+        assert.match(errors[0], /boom/)
+      } finally {
+        socket.destroy()
+      }
+      await assertNextServed(port)
+    })
+  }
 
   it('a handler that rejects: a 500 that keeps the connection', { timeout: 5000 }, async () => {
     const { port, errors } = await start(async (req) => {
