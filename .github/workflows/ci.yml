@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      e2e:
+        description: Run cli:e2e
+        type: boolean
+        default: true
+  # release.yml runs it as the gate before publishing
+  workflow_call:
+    inputs:
+      e2e:
+        description: Run cli:e2e
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bun:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: drizzle_app
+        ports:
+          - '127.0.0.1:5432:5432'
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7.2-alpine
+        ports:
+          - '127.0.0.1:6379:6379'
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2.2.0
+        with:
+          bun-version: '1.4.4'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '26'
+      - run: bun install --frozen-lockfile
+      # drizzle-app and full-app both migrate a users table of their own into public
+      - name: Create the database of full-app
+        run: docker exec ${{ job.services.postgres.id }} createdb -U postgres full_app
+      - run: bun run format:check
+      # Also builds the dist the tests import
+      - run: bun run typecheck
+      - run: bun run test
+        env:
+          REDIS_TEST_URL: redis://127.0.0.1:6379
+      - run: bun test examples/drizzle-app
+        env:
+          DATABASE_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/drizzle_app
+      - run: bun test examples/full-app
+        env:
+          DATABASE_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/full_app
+
+  node:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node:
+          - '22.12.0'
+          - '24'
+          - '26'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2.2.0
+        with:
+          bun-version: '1.4.4'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - run: bun run test:node-server
+      - run: bun run test:uws
+
+  e2e:
+    if: inputs.e2e
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2.2.0
+        with:
+          bun-version: '1.4.4'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '26'
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed  # v2.0.5
+        with:
+          deno-version: '2.9.8'
+      - run: bun install --frozen-lockfile
+      # cli:e2e builds the packages itself and writes its work dir, logs included, to $TMPDIR/miia-e2e-*
+      - run: |
+          mkdir -p "$TMPDIR"
+          bun run cli:e2e
+        env:
+          TMPDIR: ${{ runner.temp }}/e2e
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: e2e-logs
+          path: ${{ runner.temp }}/e2e/miia-e2e-*/logs
+          if-no-files-found: ignore

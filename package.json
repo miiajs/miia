@@ -20,7 +20,7 @@
     "test": "bun test --path-ignore-patterns 'packages/uws-server' --path-ignore-patterns 'packages/node-server/test/*.node.test.ts' --path-ignore-patterns 'packages/cli/templates/**'",
     "test:uws": "node --experimental-strip-types --no-warnings --test packages/uws-server/test/*.test.ts",
     "test:node-server": "node --experimental-strip-types --no-warnings --test packages/node-server/test/*.node.test.ts",
-    "typecheck": "tsc --build tsconfig.build.json --noEmit && bun run build && bun run typecheck:tests && bun run typecheck:examples && bun run typecheck:templates",
+    "typecheck": "bun run build && bun run typecheck:tests && bun run typecheck:examples && bun run typecheck:templates",
     "typecheck:tests": "tsc -p tsconfig.test.json",
     "typecheck:examples": "tsc --noEmit -p examples/drizzle-app && tsc --noEmit -p examples/papr-app && tsc --noEmit -p examples/mongoose-app && tsc --noEmit -p examples/full-app && tsc --noEmit -p examples/messaging-app && tsc --noEmit -p examples/uws-app",
     "typecheck:templates": "tsc --noEmit -p packages/cli/templates",
@@ -36,7 +36,7 @@
     "changeset:status": "changeset status --verbose",
     "align:peer-deps": "bun scripts/align-peer-deps.ts",
     "changeset:version": "bun --env-file=.env.local changeset version && bun run align:peer-deps && bun install --lockfile-only",
-    "release": "bun run clean:dist && bun run build && changeset publish --no-git-tag"
+    "release": "bun run clean:dist && bun run build && bun scripts/release.ts publish"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.12",
