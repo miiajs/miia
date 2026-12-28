@@ -28,4 +28,6 @@ Every global guard is in the spec - it is serialized once in `onReady`, and `app
 
 Spec served at `{path}` (default `/docs/json`), UI at `{uiPath}/` (default `/docs/`). Only `swagger-initializer.js` is overridden.
 
+`swagger-ui-dist` is an optional peer, resolved by `swaggerUiDistPath()` in `onReady()` and only when the UI is served. With `ui: false` nothing looks for it, so the app runs without the package; a `bun build --compile` binary, which does not hold the UI's files and looks for the package from its working directory, then starts anywhere. With the UI on and no package the start fails with `[Miia] SwaggerModule serves the UI from swagger-ui-dist - install it, or pass ui: false`, the resolver's error as `cause`. The CLI's add-on serves the UI, so its manifest lists `swagger-ui-dist`; `template-versions.test.ts` checks it, as optional peers are skipped by the required-peer test there.
+
 Swagger routes register themselves with `{ skipGlobalGuards: true, skipGlobalPrefix: true }` so the UI stays reachable even when the app has a global `AuthGuard` via `app.useGuard()`, and stays at its configured `path`/`uiPath` under a `globalPrefix`. Global middleware from `app.use()` (CORS, logging, request-id) still applies to swagger endpoints - only guards are opted out.

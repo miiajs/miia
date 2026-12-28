@@ -6,7 +6,18 @@ import { SpecBuilder, type DiscoveredController } from './builder/index.js'
 import { SWAGGER_OPTIONS } from './swagger.module.js'
 import { buildSwaggerInitializer } from './swagger-ui.js'
 
-const swaggerUiDistPath = dirname(fileURLToPath(import.meta.resolve('swagger-ui-dist/package.json')))
+/** Resolved when the UI is served, not on import: an app with `ui: false` runs without the package. */
+export function swaggerUiDistPath(resolve = (id: string) => import.meta.resolve(id)): string {
+  let url: string
+  try {
+    url = resolve('swagger-ui-dist/package.json')
+  } catch (cause) {
+    throw new Error('[Miia] SwaggerModule serves the UI from swagger-ui-dist - install it, or pass ui: false', {
+      cause,
+    })
+  }
+  return dirname(fileURLToPath(url))
+}
 
 @Injectable({ hint: 'SwaggerModule.configure()' })
 export class SwaggerService {
@@ -53,7 +64,7 @@ export class SwaggerService {
         },
         { skipGlobalGuards: true, skipGlobalPrefix: true },
       )
-      this.router.add('GET', `${uiPath}/*`, createStaticHandler(swaggerUiDistPath, { maxAge: 3600 }), {
+      this.router.add('GET', `${uiPath}/*`, createStaticHandler(swaggerUiDistPath(), { maxAge: 3600 }), {
         skipGlobalGuards: true,
         skipGlobalPrefix: true,
       })

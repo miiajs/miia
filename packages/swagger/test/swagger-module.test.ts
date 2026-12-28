@@ -1,9 +1,13 @@
-import { describe, expect, it } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { z } from 'zod'
 import type { CanActivate, RequestContext } from '@miiajs/core'
 import { Controller, Get, Module, Post, Status } from '@miiajs/core'
 import { TestApp } from '@miiajs/testing'
 import { ApiOperation, ApiTag, SwaggerModule, SwaggerService } from '../src/index.js'
+import { swaggerUiDistPath } from '../src/swagger.service.js'
 
 const CreateUserSchema = z.object({
   name: z.string().min(1),
@@ -234,5 +238,62 @@ describe('SwaggerModule', () => {
     expect(spec.paths['/users']).toBeUndefined()
 
     await app.close()
+  })
+})
+
+describe('SwaggerModule without swagger-ui-dist', () => {
+  const missing = '[Miia] SwaggerModule serves the UI from swagger-ui-dist - install it, or pass ui: false'
+  const options = { title: 'Test API', version: '1.0.0' }
+  let root: string
+  let swagger: typeof import('../src/index.js')
+
+  // The sources in a directory of their own, where only the @miiajs packages can be found
+  beforeAll(async () => {
+    const packages = join(import.meta.dirname, '../..')
+    root = mkdtempSync(join(tmpdir(), 'miia-swagger-'))
+    cpSync(join(packages, 'swagger/src'), join(root, 'src'), { recursive: true })
+    mkdirSync(join(root, 'node_modules/@miiajs'), { recursive: true })
+    for (const name of ['core', 'serve-static']) {
+      symlinkSync(join(packages, name), join(root, 'node_modules/@miiajs', name))
+    }
+    swagger = await import(join(root, 'src/index.ts'))
+  })
+
+  afterAll(() => rmSync(root, { recursive: true, force: true }))
+
+  it('starts and serves the spec with ui: false', async () => {
+    @Module({
+      imports: [swagger.SwaggerModule.configure({ ...options, ui: false })],
+      controllers: [UserController],
+    })
+    class SpecOnlyModule {}
+
+    const app = await TestApp.create(SpecOnlyModule).compile()
+
+    const specRes = await app.request('GET', '/docs/json')
+    expect(specRes.status).toBe(200)
+    expect((await specRes.json()).paths['/users']).toBeDefined()
+    expect((await app.request('GET', '/docs/')).status).toBe(404)
+
+    await app.close()
+  })
+
+  it('fails the start when the UI is on, and says what to do', async () => {
+    const error = await TestApp.create(swagger.SwaggerModule.configure(options))
+      .compile()
+      .catch((e) => e)
+
+    expect(error).toBeInstanceOf(Error)
+    expect(error.message).toBe(missing)
+    expect(error.cause.message).toContain('swagger-ui-dist')
+  })
+
+  it('keeps the error of the resolver as the cause', () => {
+    const cause = new Error('not found')
+    const fail = () => {
+      throw cause
+    }
+
+    expect(() => swaggerUiDistPath(fail)).toThrow(expect.objectContaining({ message: missing, cause }))
   })
 })

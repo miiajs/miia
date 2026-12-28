@@ -92,6 +92,22 @@ describe('template manifests', () => {
     }
   })
 
+  it('bring swagger-ui-dist with @miiajs/swagger: the peer is optional, but the add-on serves the UI', () => {
+    const withSwagger = chains
+      .map((chain) => ({ label: chain.label, manifest: chainManifest(chain.dirs, chain.runtime) }))
+      .filter(({ manifest }) => '@miiajs/swagger' in allDeps(manifest))
+
+    expect(withSwagger.map(({ label }) => label)).toEqual(
+      expect.arrayContaining(runtimes.map((runtime) => `${runtime} + swagger`)),
+    )
+    for (const { label, manifest } of withSwagger) {
+      expect({ label, dependencies: Object.keys(manifest.dependencies ?? {}) }).toEqual({
+        label,
+        dependencies: expect.arrayContaining(['@miiajs/swagger', 'swagger-ui-dist']),
+      })
+    }
+  })
+
   it('pick versions inside the peer ranges of the repo packages', () => {
     for (const file of files) {
       const manifest = JSON.parse(readFileSync(file, 'utf-8')) as Manifest
