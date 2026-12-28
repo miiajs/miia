@@ -30,7 +30,7 @@ export class __Name__Controller {
     return this.__name__Service.update(id, await ctx.json<Update__Name__Input>())
   }
 
-  // Without @Status(204) a null result answers 200 with an empty body
+  // Without @Status(204) the returned null goes out as JSON with a 200
   @Delete(':id', { params: __Name__IdParamsSchema })
   @Status(204)
   async remove(ctx: RequestContext) {

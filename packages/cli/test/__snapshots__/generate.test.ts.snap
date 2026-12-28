@@ -202,7 +202,7 @@ export class UserProfileController {
     return this.userProfileService.update(id, await ctx.json<UpdateUserProfileInput>())
   }
 
-  // Without @Status(204) a null result answers 200 with an empty body
+  // Without @Status(204) the returned null goes out as JSON with a 200
   @Delete(':id', { params: UserProfileIdParamsSchema })
   @Status(204)
   async remove(ctx: RequestContext) {

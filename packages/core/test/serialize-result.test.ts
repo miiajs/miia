@@ -345,9 +345,94 @@ describe('a returned value is serialized once', () => {
         expect(await send(setup(() => Symbol('value')))).toEqual(UNCAUGHT)
       })
 
-      it('a returned undefined or null: an empty 200', async () => {
-        expect(await send(setup(() => undefined))).toMatchObject({ status: 200, type: null, body: '' })
-        expect(await send(setup(() => null))).toMatchObject({ status: 200, type: null, body: '' })
+      for (const mode of ['sync', 'async']) {
+        it(`a returned undefined: an empty 200 - ${mode} handler`, async () => {
+          expect(await send(setup(returning(() => undefined)[mode]))).toMatchObject({
+            status: 200,
+            type: null,
+            body: '',
+          })
+        })
+
+        it(`a returned null: null as JSON - ${mode} handler`, async () => {
+          const handler = returning(() => null)[mode]
+          expect(await send(setup(handler))).toMatchObject({ status: 200, type: 'application/json', body: 'null' })
+          expect(await send(setup(handler), 'HEAD')).toMatchObject({ status: 200, type: 'application/json', body: '' })
+        })
+      }
+
+      it('a returned null keeps the status, the headers and the Content-Type of the handler', async () => {
+        const handler = (ctx: RequestContext) => {
+          ctx.res.status(201).header('Content-Type', 'application/vnd.api+json')
+          return null
+        }
+        expect(await send(setup(handler))).toMatchObject({
+          status: 201,
+          type: 'application/vnd.api+json',
+          body: 'null',
+        })
+      })
+
+      it('a returned null under 204, 205 and 304: no body', async () => {
+        for (const status of [204, 205, 304]) {
+          const handler = (ctx: RequestContext) => {
+            ctx.res.status(status)
+            return null
+          }
+          expect(await send(setup(handler))).toMatchObject({ status, type: null, body: '' })
+        }
+      })
+
+      it('a returned null next to a body on ctx.res: that body', async () => {
+        const handler = (ctx: RequestContext) => {
+          ctx.res.text('own')
+          return null
+        }
+        expect(await send(setup(handler))).toMatchObject({ type: 'text/plain; charset=utf-8', body: 'own' })
+      })
+
+      for (const [kind, value] of [
+        ['an object', { a: 1 }],
+        ['null', null],
+        ['nothing', undefined],
+      ] as const) {
+        it(`redirect(), then ${kind} returned: the redirect without a body`, async () => {
+          const handler = (ctx: RequestContext) => {
+            ctx.res.redirect('/login')
+            return value
+          }
+          const redirect = { status: 302, type: null, location: '/login', body: '' }
+          expect(await send(setup(handler))).toEqual(redirect)
+          expect(await send(setup(handler), 'HEAD')).toEqual(redirect)
+        })
+      }
+
+      it('redirect() taken back with status(200): the returned value', async () => {
+        const handler = (ctx: RequestContext) => {
+          ctx.res.redirect('/login').status(200)
+          return { a: 1 }
+        }
+        expect(await send(setup(handler))).toMatchObject({ status: 200, type: 'application/json', body: '{"a":1}' })
+      })
+
+      it('redirect(), then a returned Response: the Response', async () => {
+        const handler = (ctx: RequestContext) => {
+          ctx.res.redirect('/login')
+          return new Response('raw', { status: 201 })
+        }
+        expect(await send(setup(handler))).toMatchObject({ status: 201, location: null, body: 'raw' })
+      })
+
+      it('redirect() replaced by json(): the JSON under the status of the redirect', async () => {
+        const handler = (ctx: RequestContext) => {
+          ctx.res.redirect('/login').json({ own: true })
+          return { a: 1 }
+        }
+        expect(await send(setup(handler))).toMatchObject({
+          status: 302,
+          type: 'application/json',
+          body: '{"own":true}',
+        })
       })
 
       it('HEAD never serializes it', async () => {
@@ -392,6 +477,81 @@ describe('a returned value is serialized once', () => {
       })
     })
   }
+})
+
+describe('a redirect() of a middleware', () => {
+  const redirectTo =
+    (when: 'before' | 'after'): Middleware =>
+    async (ctx, next) => {
+      if (when === 'before') ctx.res.redirect('/login')
+      await next()
+      if (when === 'after') ctx.res.redirect('/login')
+    }
+
+  for (const when of ['before', 'after'] as const) {
+    for (const [kind, value] of [
+      ['an object', { a: 1 }],
+      ['null', null],
+      ['nothing', undefined],
+    ] as const) {
+      it(`${when} next(), ${kind} returned: the redirect without a body - global and route middleware`, async () => {
+        const redirect = { status: 302, type: null, location: '/login', body: '' }
+        const mw = redirectTo(when)
+        expect(await send(new Miia({ logger: false }).use(mw).addRoute('GET', '/', () => value))).toEqual(redirect)
+        expect(await send(routeApp(() => value, { use: [mw] }))).toEqual(redirect)
+      })
+    }
+  }
+
+  it('before next(), then status(200) in the handler: the returned value', async () => {
+    const handler = (ctx: RequestContext) => {
+      ctx.res.status(200)
+      return null
+    }
+    const answer = { status: 200, type: 'application/json', body: 'null' }
+    const mw = redirectTo('before')
+    expect(await send(new Miia({ logger: false }).use(mw).addRoute('GET', '/', handler))).toMatchObject(answer)
+    expect(await send(routeApp(handler, { use: [mw] }))).toMatchObject(answer)
+  })
+
+  it('replaced by json() after next(): the JSON', async () => {
+    const answer: Middleware = async (ctx, next) => {
+      await next()
+      ctx.res.status(503).json({ late: true })
+    }
+    const app = routeApp(() => null, { use: [redirectTo('before')] }).use(answer)
+    expect(await send(app)).toMatchObject({ status: 503, type: 'application/json', body: '{"late":true}' })
+  })
+
+  it('a value it hides is not serialized', async () => {
+    const handler = () => ({ id: 1n })
+    const app = new Miia({ logger: false }).use(redirectTo('before')).addRoute('GET', '/', handler)
+    expect(await send(app)).toEqual({ status: 302, type: null, location: '/login', body: '' })
+  })
+})
+
+describe('null and a middleware that writes after next()', () => {
+  it('a body replaces it, a status alone keeps it, a 204 drops it', async () => {
+    const answers: [(ctx: RequestContext) => void, { status: number; type: string | null; body: string }][] = [
+      [(ctx) => ctx.res.status(418).text('teapot'), { status: 418, type: 'text/plain; charset=utf-8', body: 'teapot' }],
+      [(ctx) => ctx.res.status(503), { status: 503, type: 'application/json', body: 'null' }],
+      [(ctx) => ctx.res.status(204), { status: 204, type: null, body: '' }],
+    ]
+    for (const [write, expected] of answers) {
+      const mw: Middleware = async (ctx, next) => {
+        await next()
+        write(ctx)
+      }
+      expect(await send(new Miia({ logger: false }).use(mw).addRoute('GET', '/', () => null))).toMatchObject(expected)
+      expect(await send(routeApp(() => null, { use: [mw] }))).toMatchObject(expected)
+    }
+  })
+
+  it('a middleware that does not call next() still answers with an empty body', async () => {
+    const stop: Middleware = async () => {}
+    const app = new Miia({ logger: false }).use(stop).addRoute('GET', '/', () => null)
+    expect(await send(app)).toMatchObject({ status: 200, type: null, body: '' })
+  })
 })
 
 describe('serialized before the code a middleware runs after next()', () => {

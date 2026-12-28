@@ -772,7 +772,7 @@ export class Miia {
       if (status >= 300 && status !== 304) res._restorePolicy()
     }
     let response: Response
-    if (result != null && !res._modified && method !== 'HEAD' && !(result instanceof Response)) {
+    if (result !== undefined && !res._modified && method !== 'HEAD' && !(result instanceof Response)) {
       response = new res._responseClass(serialized === UNSERIALIZED ? jsonText(result) : serialized, JSON_RESPONSE_INIT)
     } else if (result instanceof Response) {
       if (method === 'HEAD') cancelResponseBody(result)
@@ -782,7 +782,7 @@ export class Miia {
     } else if (isNullBodyStatus(res.getStatus())) {
       response = withoutBody(res)
     } else {
-      if (result != null && !hasBody(res)) {
+      if (result !== undefined && !hasBody(res)) {
         if (method !== 'HEAD') sendJson(res, result, serialized)
         else if (!headersOf(res)?.has('content-type')) res.header('Content-Type', 'application/json')
       }
@@ -1186,9 +1186,15 @@ async function closeBunServer(server: ReturnType<typeof globalThis.Bun.serve>, e
   await (server.pendingRequests === 0 ? server.stop(true) : closing)
 }
 
-/** Whether the handler or a middleware already gave the response a body - `_body` is private to ResponseBuilder. */
+/**
+ * Whether the handler or a middleware already gave the response a body, or made it a redirect, which has none - `_body`
+ * and `_redirected` are private to ResponseBuilder.
+ */
 function hasBody(res: ResponseBuilder): boolean {
-  return (res as unknown as { _body: BodyInit | null })._body !== null
+  const { _body, _redirected } = res as unknown as { _body: BodyInit | null; _redirected: boolean }
+  if (_body !== null) return true
+  const status = res.getStatus()
+  return _redirected && status >= 300 && status < 400
 }
 
 /** The body set so far - `_body` is private to ResponseBuilder. */
@@ -1228,10 +1234,10 @@ function stackAtLimitZero(): boolean {
 
 /**
  * The handler's result serialized where the middleware around it sees a failure, as respond() would serialize it: not
- * for HEAD, a Response or `ctx.res`, next to a body set on `ctx.res` or under a status without one.
+ * for HEAD, a Response or `ctx.res`, next to a body or a redirect set on `ctx.res` or under a status without a body.
  */
 function serializeResult(ctx: Context, value: unknown, method: string): void {
-  if (value == null || value === ctx.res || value instanceof Response || method === 'HEAD') return
+  if (value === undefined || value === ctx.res || value instanceof Response || method === 'HEAD') return
   const res = ctx.res
   if (hasBody(res) || isNullBodyStatus(res.getStatus())) return
   ctx._serialized = jsonText(value)

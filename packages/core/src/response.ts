@@ -124,6 +124,8 @@ export class ResponseBuilder {
   private _status = 200
   private _headers: Headers | null = null
   private _body: BodyInit | null = null
+  /** A redirect is an answer without a body: a returned value does not become one. */
+  private _redirected = false
   /** @internal */
   _modified = false
   /**
@@ -351,6 +353,7 @@ export class ResponseBuilder {
     }
     if (this._phase === 1) this._phase = 2
     this._status = status
+    this._redirected = true
     const headers = this.ensureHeaders()
     if (this._body !== null) {
       cancelBody(this._body)
