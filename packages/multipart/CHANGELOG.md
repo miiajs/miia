@@ -1,5 +1,13 @@
 # @miiajs/multipart
 
+## 0.10.0
+
+### Patch Changes
+
+- [`60818aa`](https://github.com/miiajs/miia/commit/60818aa27b5d26807b212ba1627ff0cc4e6f66c4) Thanks [@matiushev](https://github.com/matiushev)! - A chunked upload that `@miiajs/node-server`, `@miiajs/uws-server` or Bun stops past its cap made `ctx.parts` and `ctx.form()` reject with the server's own body-limit `Error`, so a middleware catching around `await next()` saw a plain `Error` rather than an `HttpException`. They now reject with a `PayloadTooLargeException` (`413`) without `details`; the parser's own limits keep theirs.
+
+- [`fe5c0be`](https://github.com/miiajs/miia/commit/fe5c0befa0b5510771471470a01558cb41a3f9f5) Thanks [@matiushev](https://github.com/matiushev)! - A chunked upload over the body budget is now stopped in front of the parser - by the server adapter or `@miiajs/core`, at the route's limit, which is the budget - so its `413` carries their message and no `details`. `{ limit: 'bodyLimit' }` came from the parser counting the body itself, which `createPartStream()` used on its own still does.
+
 ## 0.9.0
 
 ### Minor Changes

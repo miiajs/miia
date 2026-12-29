@@ -1,5 +1,27 @@
 # @miiajs/messaging
 
+## 0.10.0
+
+### Minor Changes
+
+- [`4d2959e`](https://github.com/miiajs/miia/commit/4d2959e5439728b892dab4e3b08e92c246312495) Thanks [@matiushev](https://github.com/matiushev)! - `MessageBus.publish()` takes a lifetime: `publish(LetterQueued, letter, { ttl: 15 * 60_000 })`, in milliseconds. The envelope carries it as `meta.expiresAt`, and once it has passed the bus skips the message instead of calling the handler - on the first delivery and on every retry, with any transport. A skipped message is acked with one warning and does not go to the DLQ. A dead letter does not expire, so a `dlqEvent()` handler still gets it. The third parameter's type is exported as `PublishOptions`.
+
+  A consumer still on an older version ignores `expiresAt` and handles the expired message, so upgrade consumers before publishers.
+
+### Patch Changes
+
+- [`71c7f20`](https://github.com/miiajs/miia/commit/71c7f202d2679a1566436dc7c59a3030272fa442) Thanks [@matiushev](https://github.com/matiushev)! - `MessageBus` checks the options of all its `@On` handlers before it subscribes the first one. Until now it checked and subscribed them one by one, so when a later handler failed its check - `@Idempotent` without a store, a dispatch mode the transport does not support - the earlier ones were already consuming messages in an app that was failing to start.
+
+- [`09f311d`](https://github.com/miiajs/miia/commit/09f311d3645ecffea85c678a7157de341e72905a) Thanks [@matiushev](https://github.com/matiushev)! - With `inMemoryTransport({ cloneOnPublish: true })`, a payload that `structuredClone` refuses - one holding a function or a symbol - crashed the process: `publish()` had already resolved, the clone failed later, before the handler, and its `DataCloneError` was an unhandled rejection. The payload is now cloned when it is published, so `publish()` (and `MessageBus.publish()`) rejects with that error, whether or not anything subscribes, and nothing is delivered. Each handler and each retry still gets its own copy of that snapshot, so a change made to the payload after `publish()` no longer reaches the handlers either. A failure of the transport's own logging on the last attempt of a message is no longer an unhandled rejection.
+
+- [`ebce3cb`](https://github.com/miiajs/miia/commit/ebce3cb45db2a3586606f89e6e7b4d7ed694b7a1) Thanks [@matiushev](https://github.com/matiushev)! - A handler that passed the whole `meta` it received on to `MessageBus.publish()` also passed on its `timestamp`, `attempt` and `lastError`. The handler of the new message saw the time of the old one, and the new message could start with retries already spent: published from the DLQ handler of a message that had run out of attempts, it went to the DLQ on its first failure. Every published message now starts at attempt 1, with its own `timestamp` and no `lastError`; the tracing fields are passed on as before.
+
+- [`e8698c1`](https://github.com/miiajs/miia/commit/e8698c1fea3558ef511d580313513a981e5c4fbc) Thanks [@matiushev](https://github.com/matiushev)! - A token's `name` is the name it was given, and a new `kind` says what the token is. `createToken<T>(name, { kind?, hint? })` takes it, and messages show a token with a kind as `kind(name)`: `MongooseModel(User)`, `PaprModel(users)`, `Config(payments)`, `mongooseConnection(analytics)`, `MessageBus(kafka)`. `formatToken(token)` is exported from `@miiajs/core` and returns that label; a class prints its own name. `defineModel('User', schema).name` is now `'User'`, so it can go straight to mongoose, as in `ref: User.name`. Breaking:
+
+  - `User.modelName` (mongoose) is now `User.name`, `collectionName` (papr) is `name` and `configName` (`defineConfig()`) is `name`; the `__miiaMongooseModel` and `__miiaPaprModel` fields are gone
+  - `name` no longer holds the label: `defineModel('User', schema).name` was `'MongooseModel(User)'`, and `formatToken(User)` returns it now
+  - unnamed tokens are labelled `X()` instead of `X(default)`, and their `name` is `''`: `drizzleDb()`, `paprDb()`, `mongooseConnection()`, and in errors the internal ones such as `MongooseService()` or `MessagingOptions()`
+
 ## 0.9.0
 
 ### Minor Changes

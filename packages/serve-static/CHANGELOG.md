@@ -1,5 +1,39 @@
 # @miiajs/serve-static
 
+## 0.10.0
+
+### Minor Changes
+
+- [`136d1b7`](https://github.com/miiajs/miia/commit/136d1b7d7723fd6f9d706b466d127761c168d967) Thanks [@matiushev](https://github.com/matiushev)! - The static handler caches what it resolves. The first request for a path runs `realpath()` and the symlink check once and keeps the file it found with its `ETag`, `Last-Modified`, size and `Content-Type`; every request still runs one `stat()` on that file, so a changed or deleted file is seen at once. A path that resolves to nothing is not cached, so a file added while the app runs is served at once, and concurrent first requests for a path share one lookup.
+
+  - The new `cache` option takes `false` (resolve the path on every request) or `{ ttl, maxEntries, memoryFileSize, memoryBudget }`: a cached path is re-resolved in the background every `ttl` milliseconds (default `10000`; with `Infinity` a symlink changed inside `root` is never seen), up to `maxEntries` paths are kept (default `10000`, the oldest goes first), and the bytes of files up to `memoryFileSize` stay in memory (default `0`, off) within `memoryBudget` (default 32 MiB). A `ttl` of `0` or below throws a `TypeError` that points to `cache: false`.
+  - The body goes out as `Bun.file()` on Bun, sliced for a `206`; on Node and Deno a file up to 512 KiB is read whole and a larger one or a range is streamed with `node:fs`. A file that is read whole and vanishes after the `stat` is a `404`, with none of its headers.
+
+- [`ff96f3b`](https://github.com/miiajs/miia/commit/ff96f3b75d41d6d7790e6ab8278b9bc6ddaa7a1d) Thanks [@matiushev](https://github.com/matiushev)! - The static handler writes its answer to `ctx.res` instead of returning a `Response`, so `createStaticHandler()` now returns `(ctx: RequestContext) => Promise<void>`. Headers that middleware put on `ctx.res` - CORS, a request id, `Cache-Control`, cookies - now go out with the file, the `304`, the `416` and the trailing-slash redirect, where a returned `Response` left them out, and a header serve-static sets itself replaces one of the same name, except its default `Cache-Control`, which goes out only when none is set, and `Vary`, which it appends to. A session middleware's `Set-Cookie` is therefore on every file, a global `Cache-Control: no-store` applies to the files when `maxAge` is `0`, and a `Content-Encoding` set before `next()` labels the raw file as encoded.
+
+- [`8a5a373`](https://github.com/miiajs/miia/commit/8a5a3730254fec88036202b7138628b621d2d150) Thanks [@matiushev](https://github.com/matiushev)! - Default answers follow RFC 9110 more closely:
+
+  - `Cache-Control`: with `maxAge: 0` a file and its `304` get `max-age=0`, where they had none, and the SPA fallback gets `no-cache`; both go out only when no middleware set a `Cache-Control`, so a global `no-store` still applies. `maxAge` above `0` keeps replacing the header on a file and its `304`, and no longer applies to a `416` or the fallback: a `416` and the trailing-slash `301` get `max-age=0` unless a middleware set one, and a fallback `index.html` stays `no-cache` under a year-long `maxAge`.
+  - The fallback ignores `Range` and `If-Range` and always goes out whole, without `Accept-Ranges`; `ETag`, `Last-Modified` and the `304` work as before.
+  - `.js`, `.mjs` and `.cjs` go out as `text/javascript; charset=utf-8` (RFC 9239) instead of `application/javascript`, and the built-in table knows 33 more extensions, among them `.webmanifest`, `.md`, `.vtt`, `.jxl`, `.heic`, `.m4a`, `.flac`, `.mov`, `.m3u8`, `.mpd`, `.glb` and `.7z`. Every `text/*` type and any type with a `+json` or `+xml` suffix gets `; charset=utf-8`. The Swagger UI files of `@miiajs/swagger` now go out as `text/javascript`; `swagger-initializer.js` keeps `application/javascript`.
+  - With `dotfiles: false`, `.well-known` as the first segment of the path is served (RFC 8615); a dotfile inside it and a `.well-known` deeper in the path are still a `404`, and a missing file there never gets the SPA fallback. `fallback: '.well-known/...'` no longer throws at startup.
+  - The `Location` of the trailing-slash redirect is always a path with one leading slash plus the query (`/static/docs/?v=1`), never a full URL built from the request's `Host`; `http://host//docs` on a mount at the root redirects to `/docs/`, not to the protocol-relative `//docs/`.
+  - A file URL with a trailing slash (`/static/app.js/`, `/static/app.js%2F`) is a `404`, where it served the file; a directory with one still serves its index.
+  - `Range` is parsed as RFC 9110 §14.1.1 defines it: the unit `bytes` in any case, positions of digits only (`bytes=1a-2` or `bytes=+1-2` is ignored and the whole file goes out), `bytes=-0` and `bytes=0-` on an empty file answer `416`, a non-zero suffix on an empty file the whole, empty `200`.
+
+- [`aaf1084`](https://github.com/miiajs/miia/commit/aaf1084385f84d0bbafffd2da9d00916fe4e52fe) Thanks [@matiushev](https://github.com/matiushev)! - Six new options:
+
+  - `extensions: ['html']` serves `/about` from `about.html` when there is no file `about` and no directory `about/` with an index; only for a path with no extension and no trailing slash, so `/about/` never serves `about.html`. A name that is empty or holds `/`, `\` or another `.` throws a `TypeError` at startup.
+  - `redirect: false` serves the index of a directory without the trailing slash, the mount root included, instead of the 301.
+  - `notFound: '404.html'` answers every 404 of the handler - a missing file, the dotfile guard, a `..` path - with that file and status 404, after the SPA fallback; it goes out with `Cache-Control: no-cache` unless a middleware set one, and without `ETag`, `Last-Modified`, `304` or `Range`. It is checked against the dotfile guard at startup, like `fallback`.
+  - `cacheControl: (path) => string | null` sets the `Cache-Control` of each file from its path inside the mount (`assets/app.js`, `docs/index.html`), in place of `maxAge`; `null` sends none. It is called once per cached entry and does not apply to a `416`, a redirect, the fallback or the 404 page.
+  - `immutable: true` adds `immutable` to the `Cache-Control` of a `maxAge` above `0`.
+  - `precompressed: true` sends a ready `.br`, `.zst` or `.gz` file next to the one requested when `Accept-Encoding` accepts its coding, in that order, with its own `ETag`, `Content-Length` and `Last-Modified`; every answer for such a file carries `Vary: Accept-Encoding`, appended to a `Vary` a middleware set. A request with a `Range` header, a variant that is missing or older than the file, and one that vanishes before it is read get the file itself.
+
+### Patch Changes
+
+- [`6f7587a`](https://github.com/miiajs/miia/commit/6f7587a3b16e6728b21930969b82c313d3d9feaa) Thanks [@matiushev](https://github.com/matiushev)! - A file stream was left open when writing the file's headers threw. A `getMimeType()` or `cacheControl()` value with a control character makes the header write throw once the file is open, and the request ends in a `500`; when the body was a `node:fs` stream - a file above 512 KiB or a range on Node and Deno, a large file under a `Range` the answer does not honour on Bun - nothing cancelled it, so it kept its file descriptor and enough such requests ran the process out of them (`EMFILE`). The stream is now cancelled before the error goes on.
+
 ## 0.9.0
 
 ### Patch Changes

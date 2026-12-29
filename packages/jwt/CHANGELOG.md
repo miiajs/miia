@@ -1,5 +1,11 @@
 # @miiajs/jwt
 
+## 0.10.0
+
+### Minor Changes
+
+- [`3e629e2`](https://github.com/miiajs/miia/commit/3e629e21782fc2284020f59c06eccf44d838392a) Thanks [@matiushev](https://github.com/matiushev)! - jose 5 is supported: `@miiajs/jwt` takes `jose` `^5.0.0 || ^6.0.0` (was `^6.0.0`). With jose 5 on Node, a key from its `generateKeyPair()` or `importPKCS8()` is a `KeyObject`, which works but does not match the `string | CryptoKey` type of `privateKey` / `publicKey`: pass the PEM string or cast.
+
 ## 0.9.0
 
 ### Minor Changes

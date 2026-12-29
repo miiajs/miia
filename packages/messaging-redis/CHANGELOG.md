@@ -1,5 +1,26 @@
 # @miiajs/messaging-redis
 
+## 0.10.0
+
+### Minor Changes
+
+- [`bcbcb17`](https://github.com/miiajs/miia/commit/bcbcb1725ac29ac9eea82242d200470edb2eaf22) Thanks [@matiushev](https://github.com/matiushev)! - `concurrency` now limits everything a subscription runs at once in one process, new messages and redeliveries together. Until now it held only for new messages: after a worker died, the messages it left behind ran next to the new ones, and every housekeeping pass started more of them without waiting for the earlier ones, so slow handlers ended up all running at once - with `concurrency: 1` as well.
+
+  A redelivery that waits for a free slot goes before the next new message. A new message that was read just as a redelivery took the last slot goes back to its group without an attempt spent and runs up to `retryIntervalMs` later, on any replica with room for it.
+
+  A handler that never returns now holds its slot for good, for retries as well as for new messages, so with `concurrency: 1` that subscription handles nothing more until the process restarts. Give the calls a handler makes a timeout. It no longer delays the retries of other groups, and the warning `Retry pass gave up waiting on redeliveries` is gone.
+
+- [`5df4380`](https://github.com/miiajs/miia/commit/5df4380938590a3bf3b237e1ecfdcd5458ba8133) Thanks [@matiushev](https://github.com/matiushev)! - **Breaking:** the Redis Streams transport removes an entry from the stream once every consumer group has processed it. Until now it never removed anything, so streams grew without a limit. The first passes after the upgrade also remove the processed history that is already there. An entry some group has not read, is still handling or will retry is never removed.
+
+  The new `retention` option of `redisStreamsTransport()` sets how long entries stay, in milliseconds or `'forever'`: `processed` (default `0`) counts from publish, `deadLetters` (default `'forever'`) from the move to `<topic>.dlq`. To keep the old behaviour, for example for a stream used as an event log, set `retention: { processed: 'forever' }` in every service that subscribes to the topic - the shortest retention wins.
+
+  A new group with `initialPosition: 'earliest'` or `{ since }` sees only what is still in the stream; `processed` sized to the gap covers it. What was published before a group that starts at `'latest'` counts as processed, so on a first deploy the backlog from before the worker's first start is removed; `'earliest'` on the handler gets it delivered. A user with a restricted ACL needs `EXISTS`, `XINFO`, `XPENDING`, `TIME` and `XTRIM` on the topics and their `.dlq` streams - without them the transport logs one warning and keeps everything.
+
+### Patch Changes
+
+- Updated dependencies [[`71c7f20`](https://github.com/miiajs/miia/commit/71c7f202d2679a1566436dc7c59a3030272fa442), [`09f311d`](https://github.com/miiajs/miia/commit/09f311d3645ecffea85c678a7157de341e72905a), [`ebce3cb`](https://github.com/miiajs/miia/commit/ebce3cb45db2a3586606f89e6e7b4d7ed694b7a1), [`4d2959e`](https://github.com/miiajs/miia/commit/4d2959e5439728b892dab4e3b08e92c246312495), [`e8698c1`](https://github.com/miiajs/miia/commit/e8698c1fea3558ef511d580313513a981e5c4fbc)]:
+  - @miiajs/messaging@0.10.0
+
 ## 0.9.0
 
 ### Minor Changes

@@ -1,5 +1,20 @@
 # @miiajs/swagger
 
+## 0.10.0
+
+### Minor Changes
+
+- [`f1c927c`](https://github.com/miiajs/miia/commit/f1c927c61df5f8fb4d900e71094c795e57ddb6d7) Thanks [@matiushev](https://github.com/matiushev)! - `swagger-ui-dist` is an optional peer dependency, needed only by an app that serves the UI. The package used to be looked up on import, so an app with `ui: false` did not start without it either, and a binary made by `bun build --compile` stopped with `Cannot find module 'swagger-ui-dist/package.json'` when started away from its `node_modules`. With `ui: false` nothing looks for the package now, and both start. With the UI on, install it as before: without it the start fails with `[Miia] SwaggerModule serves the UI from swagger-ui-dist - install it, or pass ui: false`, and the original error is its `cause`.
+
+### Patch Changes
+
+- [`ff96f3b`](https://github.com/miiajs/miia/commit/ff96f3b75d41d6d7790e6ab8278b9bc6ddaa7a1d) Thanks [@matiushev](https://github.com/matiushev)! - The spec and `swagger-initializer.js` are written to `ctx.res` instead of returned as a `Response`, so headers that global middleware put on `ctx.res` - CORS, a request id - reach the documentation endpoints, the Swagger UI files from `@miiajs/serve-static` included. Their `Content-Type` and status `200` are unchanged.
+
+- [`aa20eae`](https://github.com/miiajs/miia/commit/aa20eae1e6407facf4524389008ebe6eea3c8863) Thanks [@matiushev](https://github.com/matiushev)! - A response without a description is described by the reason phrase core answers with (`statusText()`), so every registered status gets one - `303` is `See Other`, `503` is `Service Unavailable` - instead of `Response` for all but a dozen codes.
+
+- Updated dependencies [[`136d1b7`](https://github.com/miiajs/miia/commit/136d1b7d7723fd6f9d706b466d127761c168d967), [`ff96f3b`](https://github.com/miiajs/miia/commit/ff96f3b75d41d6d7790e6ab8278b9bc6ddaa7a1d), [`8a5a373`](https://github.com/miiajs/miia/commit/8a5a3730254fec88036202b7138628b621d2d150), [`aaf1084`](https://github.com/miiajs/miia/commit/aaf1084385f84d0bbafffd2da9d00916fe4e52fe), [`6f7587a`](https://github.com/miiajs/miia/commit/6f7587a3b16e6728b21930969b82c313d3d9feaa)]:
+  - @miiajs/serve-static@0.10.0
+
 ## 0.9.0
 
 ### Minor Changes

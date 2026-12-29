@@ -1,5 +1,0 @@
----
-'@miiajs/node-server': minor
----
-
-The `mode` option of `serve()` is gone, and native mode with it: `serve()` always works as it did by default, with the lazy `Request` proxy and the adapter's `LightResponse`. `mode: 'native'` is no longer accepted - TypeScript code that passes it does not compile, and in plain JavaScript the option is ignored. A `TRACE` request, which native mode answered with `501`, reaches the app, and `req.url` keeps the `Host` header as it came, as on Bun and Deno; routing goes by the request target either way.

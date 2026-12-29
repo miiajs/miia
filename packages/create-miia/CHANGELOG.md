@@ -1,5 +1,12 @@
 # create-miia
 
+## 0.10.0
+
+### Patch Changes
+
+- Updated dependencies [[`8390e06`](https://github.com/miiajs/miia/commit/8390e06cb86ee193d3d6697f6fc1183118615ef8), [`2c0e306`](https://github.com/miiajs/miia/commit/2c0e3067c6a7b96e6d70a58c54c4a5087e973703), [`1c95de9`](https://github.com/miiajs/miia/commit/1c95de9716797268422153e02098ab1d2c31718d)]:
+  - @miiajs/cli@0.10.0
+
 ## 0.9.0
 
 ### Minor Changes

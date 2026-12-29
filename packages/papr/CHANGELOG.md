@@ -1,5 +1,17 @@
 # @miiajs/papr
 
+## 0.10.0
+
+### Minor Changes
+
+- [`3e629e2`](https://github.com/miiajs/miia/commit/3e629e21782fc2284020f59c06eccf44d838392a) Thanks [@matiushev](https://github.com/matiushev)! - Older drivers are supported. `@miiajs/mongoose` takes `mongoose` `^7.0.0 || ^8.0.0 || ^9.0.0` (was `^9.4.1`), and `@miiajs/papr` takes `papr` `^15.0.0 || ^16.0.0 || ^17.0.0` with `mongodb` `^6.0.0 || ^7.0.0` (was `papr` `^17.0.0` with `mongodb` `^7.1.1`), so an app that still runs mongoose 7 or 8, or the mongodb 6 driver, can use them. papr's own peer range still decides which driver goes with it: `mongodb` 6 for papr 15, 7 for papr 16 and 17.
+
+- [`e8698c1`](https://github.com/miiajs/miia/commit/e8698c1fea3558ef511d580313513a981e5c4fbc) Thanks [@matiushev](https://github.com/matiushev)! - A token's `name` is the name it was given, and a new `kind` says what the token is. `createToken<T>(name, { kind?, hint? })` takes it, and messages show a token with a kind as `kind(name)`: `MongooseModel(User)`, `PaprModel(users)`, `Config(payments)`, `mongooseConnection(analytics)`, `MessageBus(kafka)`. `formatToken(token)` is exported from `@miiajs/core` and returns that label; a class prints its own name. `defineModel('User', schema).name` is now `'User'`, so it can go straight to mongoose, as in `ref: User.name`. Breaking:
+
+  - `User.modelName` (mongoose) is now `User.name`, `collectionName` (papr) is `name` and `configName` (`defineConfig()`) is `name`; the `__miiaMongooseModel` and `__miiaPaprModel` fields are gone
+  - `name` no longer holds the label: `defineModel('User', schema).name` was `'MongooseModel(User)'`, and `formatToken(User)` returns it now
+  - unnamed tokens are labelled `X()` instead of `X(default)`, and their `name` is `''`: `drizzleDb()`, `paprDb()`, `mongooseConnection()`, and in errors the internal ones such as `MongooseService()` or `MessagingOptions()`
+
 ## 0.9.0
 
 ### Minor Changes

@@ -1,5 +1,15 @@
 # @miiajs/cli
 
+## 0.10.0
+
+### Patch Changes
+
+- [`8390e06`](https://github.com/miiajs/miia/commit/8390e06cb86ee193d3d6697f6fc1183118615ef8) Thanks [@matiushev](https://github.com/matiushev)! - `miia g resource` generates an async service, and the controller awaits `remove()`, so a service moved onto a database answers `404` for a missing id instead of ending the process with an unhandled rejection. The Drizzle add-ons' `drizzle.config.ts` no longer loads `.env` itself: drizzle-kit reads it on every runtime and keeps a `DATABASE_URL` set in the environment, which `process.loadEnvFile()` replaced with the `.env` value on Deno.
+
+- [`2c0e306`](https://github.com/miiajs/miia/commit/2c0e3067c6a7b96e6d70a58c54c4a5087e973703) Thanks [@matiushev](https://github.com/matiushev)! - `miia dev` stops on one Ctrl+C on Deno, and no longer cuts the app's shutdown on Node.js. On Deno the app stopped, but `deno run --watch` stayed to wait for a file change, so `miia dev` hung for 10 seconds and exited with `137`; it now stops the watcher with `SIGINT` and exits with `0`. Deno gives the app up to 500 ms to shut down there, as on a restart after a file change. On Node.js the app got `SIGTERM` twice, from `miia dev` and from `node --watch`, and the second one killed it in the middle of `onShutdown()`; it now gets one and has up to 10 seconds to finish.
+
+- [`1c95de9`](https://github.com/miiajs/miia/commit/1c95de9716797268422153e02098ab1d2c31718d) Thanks [@matiushev](https://github.com/matiushev)! - A project from `miia new --db drizzle-mysql` connects to the MySQL its README starts. mysql2 3.26.0 and later do not fetch the server's RSA key over a connection without TLS, which MySQL asks for on the first login after each start, so `db:migrate` and the app failed with `PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED`. The default `DATABASE_URL` now ends in `?allowPublicKeyRetrieval=true`, the README says to keep it for a local server only, and the template takes `mysql2` `^3.27.0`.
+
 ## 0.9.0
 
 ### Minor Changes
