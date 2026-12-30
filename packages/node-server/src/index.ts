@@ -119,9 +119,29 @@ const requestProto: Record<string | symbol, any> = {
   get signal() {
     if (!this._abortController) {
       this._abortController = new AbortController()
-      this._ensureCloseListener?.() // register close listener to abort on disconnect
+      this._watchClose() // abort on disconnect
+      // The client may be gone already, and 'close' does not come twice
+      const res = this._outgoing
+      if ((res.closed || this._incoming.socket.destroyed) && !res.writableFinished) this._onClose()
     }
     return this._abortController.signal
+  },
+
+  // Methods here, not closures made for each request: those slowed every request with a body by several percent
+  _watchClose(): void {
+    if (this._closeWatched) return
+    this._closeWatched = true
+    this._outgoing.on('close', () => this._onClose())
+  },
+  _onClose(): void {
+    if (this._abortController && !this._abortController.signal.aborted) {
+      this._abortController.abort(this._incoming.errored ?? new Error('Client connection closed'))
+    }
+    if (this._bodyReject) {
+      this._bodyReject(new Error('Client connection closed'))
+      this._bodyReject = null
+    }
+    drainIncoming(this._incoming)
   },
 
   /** Lazy connection info - read by @miiajs/core's resolveConn. */
@@ -312,6 +332,7 @@ const requestProto: Record<string | symbol, any> = {
 
 function createRequestProxy(
   incoming: IncomingMessage,
+  outgoing: ServerResponse,
   hostname: string,
   port: number,
   pathname: string,
@@ -319,6 +340,7 @@ function createRequestProxy(
 ): Request {
   const proxy = Object.create(requestProto)
   proxy._incoming = incoming
+  proxy._outgoing = outgoing
   proxy._hostname = hostname
   proxy._port = port
   proxy._pathname = pathname
@@ -328,7 +350,7 @@ function createRequestProxy(
   proxy._headers = null
   proxy._real = null
   proxy._abortController = null
-  proxy._ensureCloseListener = null
+  proxy._closeWatched = false
   proxy._bodyPromise = null
   proxy._bodyBuffer = null
   proxy._bodyStream = null
@@ -988,7 +1010,7 @@ function createListener(
       const qIdx = rawUrl.indexOf('?')
       const pathname = qIdx === -1 ? rawUrl : rawUrl.substring(0, qIdx)
       const search = qIdx === -1 ? '' : rawUrl.substring(qIdx + 1)
-      const req = createRequestProxy(nodeReq, hostname, port, pathname, search) as any
+      const req = createRequestProxy(nodeReq, nodeRes, hostname, port, pathname, search) as any
       const method = nodeReq.method || 'GET'
       const hasBody = method !== 'GET' && method !== 'HEAD'
 
@@ -1003,28 +1025,6 @@ function createListener(
         send413(nodeRes)
         drainIncoming(nodeReq)
         return
-      }
-
-      let closeListenerRegistered = false
-      const onClose = () => {
-        if (req._abortController && !req._abortController.signal.aborted) {
-          req._abortController.abort(nodeReq.errored ?? new Error('Client connection closed'))
-        }
-        if (req._bodyReject) {
-          req._bodyReject(new Error('Client connection closed'))
-          req._bodyReject = null
-        }
-        drainIncoming(nodeReq)
-      }
-      const ensureCloseListener = () => {
-        if (closeListenerRegistered) return
-        closeListenerRegistered = true
-        nodeRes.on('close', onClose)
-      }
-      // `signal` read for the first time: the client may be gone already, and 'close' does not come twice
-      req._ensureCloseListener = () => {
-        ensureCloseListener()
-        if ((nodeRes.closed || nodeReq.socket.destroyed) && !nodeRes.writableFinished) onClose()
       }
 
       if (shouldBuffer) {
@@ -1064,14 +1064,14 @@ function createListener(
           nodeReq.on('error', (err) => reject(err))
         })
         req._bodyPromise.catch(() => {}) // prevent unhandled rejection if handler never reads body
-        ensureCloseListener()
+        req._watchClose()
       } else if (hasBody) {
         // ── Stream path: large body, no Content-Length ──
         // The ceiling for a body with no valid length (`!(cl >= 0)`: a malformed one is NaN) or one over it. Core
         // moves the slot to the route's limit, and the stream `_getReal()` builds reads it on every chunk. Keep the
         // write here and the read there: core depends on the slot staying assignable between the two.
         if (maxBodySize !== false && (overCap || !(cl >= 0))) req._bodyLimit = maxBodySize
-        ensureCloseListener()
+        req._watchClose()
       }
 
       const result = handler(req)
