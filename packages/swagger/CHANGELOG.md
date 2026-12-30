@@ -1,5 +1,12 @@
 # @miiajs/swagger
 
+## 0.10.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @miiajs/serve-static@0.10.1
+
 ## 0.10.0
 
 ### Minor Changes
