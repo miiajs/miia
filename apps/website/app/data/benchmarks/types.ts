@@ -10,6 +10,14 @@ export interface BenchDataset {
   syntheticPost: BenchRow[]
   apiGet: BenchRow[]
   apiPost: BenchRow[]
+  scopedGet?: BenchRow[]
+}
+
+export interface FrameworkInfo {
+  name: string
+  version: string
+  type: string
+  runtimes: string
 }
 
 export interface EnvConfig {
@@ -19,4 +27,5 @@ export interface EnvConfig {
   date: string
   versions: { bun: string, deno: string, node: string }
   specs: string[]
+  frameworks: FrameworkInfo[]
 }

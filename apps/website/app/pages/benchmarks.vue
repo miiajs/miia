@@ -9,15 +9,7 @@ const env = ref(environments[0]!.key)
 const activeEnv = computed(() => environments.find(e => e.key === env.value)!)
 const activeData = computed(() => datasets[env.value]!)
 
-const frameworks = [
-  { name: 'MiiaJS', version: '0.6.0', type: 'Decorator-driven, DI, guards, middleware', runtimes: 'Bun, Deno, Node' },
-  { name: 'Hono', version: '4.13.3', type: 'Lightweight multi-runtime router', runtimes: 'Bun, Deno, Node' },
-  { name: 'Elysia', version: '1.4.29', type: 'Bun-native framework', runtimes: 'Bun' },
-  { name: 'Fastify', version: '5.12.1', type: 'Plugin-based Node.js framework', runtimes: 'Bun, Node' },
-  { name: 'NestJS + Fastify', version: '11.2.1', type: 'Enterprise decorator framework', runtimes: 'Bun, Node' }
-]
-
-const methodLine = `measured on MiiaJS ${frameworks[0]!.version} · Autocannon · 100 connections · 5 passes of 30 s`
+const methodLine = 'Autocannon · 100 connections · 6 rounds of 15 s'
 
 function benchTest(title: string, description: string, rows: BenchRow[]) {
   const top = Math.max(...rows.map(row => row.reqSec))
@@ -34,37 +26,50 @@ function benchTest(title: string, description: string, rows: BenchRow[]) {
   }
 }
 
-const suites = computed(() => [
-  {
-    eyebrow: 'realistic api',
-    title: 'Realistic API',
-    description: 'Full middleware stack - CORS, JWT, routing, body parsing, validation. The way real APIs work.',
-    tests: [
-      benchTest('GET /api/users/:userId/posts/:postId', 'CORS, JWT verification, nested route params, JSON response.', activeData.value.apiGet),
-      benchTest('POST /api/workspaces/:ws/projects/:proj/tasks', 'CORS, JWT, JSON body, path and query params, custom headers, UUID, 201 status. The heaviest test.', activeData.value.apiPost)
-    ]
-  },
-  {
-    eyebrow: 'synthetic',
-    title: 'Synthetic',
-    description: 'Minimal handlers - pure framework overhead with no middleware. Bare routers have a natural edge here.',
-    tests: [
-      benchTest('GET /', 'Returns { "message": "Hello, World!" }. No middleware, no parsing.', activeData.value.syntheticGet),
-      benchTest('POST /json', 'Parse a JSON body, generate a UUID, return a response.', activeData.value.syntheticPost)
-    ]
-  }
-])
+const suites = computed(() => {
+  const scopedGet = activeData.value.scopedGet
+  return [
+    {
+      eyebrow: 'realistic api',
+      title: 'Realistic API',
+      description: 'Full middleware stack - CORS, JWT, routing, body parsing. The way real APIs work.',
+      tests: [
+        benchTest('GET /api/users/:userId/posts/:postId', 'CORS, JWT verification, nested route params, JSON response.', activeData.value.apiGet),
+        benchTest('POST /api/workspaces/:ws/projects/:proj/tasks', 'CORS, JWT, JSON body, path and query params, custom headers, UUID, 201 status. The heaviest test.', activeData.value.apiPost)
+      ]
+    },
+    {
+      eyebrow: 'synthetic',
+      title: 'Synthetic',
+      description: 'Minimal handlers - pure framework overhead with no middleware. Bare routers have a natural edge here.',
+      tests: [
+        benchTest('GET /', 'Returns { "message": "Hello, World!" }. No middleware, no parsing.', activeData.value.syntheticGet),
+        benchTest('POST /json', 'Parse a JSON body, generate a UUID, return a response.', activeData.value.syntheticPost)
+      ]
+    },
+    ...(scopedGet
+      ? [{
+          eyebrow: 'request scope',
+          title: 'Request scope',
+          description: 'A request-scoped provider created for every request. Of the frameworks here only MiiaJS and NestJS have dependency injection built in, so the others sit this test out.',
+          tests: [
+            benchTest('GET /scoped', 'A request-scoped service reads the x-user-id header and looks the user up in a singleton repository. MiiaJS resolves it with ctx.resolve() in a singleton controller; in NestJS the scope bubbles up, so the controller is created per request too.', scopedGet)
+          ]
+        }]
+      : [])
+  ]
+})
 
 const methodology = [
   {
     title: 'Load parameters',
     stacked: false,
     items: [
-      { term: 'tool', detail: 'Autocannon v8+' },
+      { term: 'tool', detail: 'Autocannon v9' },
       { term: 'connections', detail: '100 concurrent' },
-      { term: 'duration', detail: '30 s per pass' },
-      { term: 'warmup', detail: '5 s at full connections, for the JIT' },
-      { term: 'passes', detail: '5, averaged with stddev' },
+      { term: 'duration', detail: '15 s per round' },
+      { term: 'warmup', detail: '30 s at full connections before every round' },
+      { term: 'rounds', detail: '6, averaged, a fresh process in each' },
       { term: 'workers', detail: '1, single-threaded, no clustering' }
     ]
   },
@@ -82,13 +87,11 @@ const methodology = [
   }
 ]
 
-// The machine name is the description up to the first comma, without the core count in parentheses
 const machines = environments.map(e => ({
   key: e.key,
-  name: e.description.split(',')[0]!.replace(/\s*\(.*\)$/, ''),
+  name: e.description.split(',')[0]!,
   lines: [
-    e.specs.slice(0, -1),
-    e.specs.slice(-1),
+    e.specs,
     [`Bun ${e.versions.bun}`, `Deno ${e.versions.deno}`, `Node.js ${e.versions.node}`]
   ],
   date: e.date
@@ -143,7 +146,7 @@ const textLink = 'inline-flex min-h-11 items-center gap-2 self-start text-ui fon
       </h1>
       <p class="max-w-reading text-lead text-toned">
         MiiaJS next to Hono, Elysia, Fastify and NestJS on Bun, Deno and Node.js. The realistic tests run with CORS, JWT,
-        routing, body parsing and validation enabled; the synthetic ones measure bare framework overhead.
+        routing and body parsing enabled; the synthetic ones measure bare framework overhead.
       </p>
       <p class="font-mono text-meta text-muted">
         {{ methodLine }}
@@ -170,7 +173,7 @@ const textLink = 'inline-flex min-h-11 items-center gap-2 self-start text-ui fon
           </button>
         </div>
         <p class="min-w-0 font-mono text-meta text-muted">
-          {{ activeEnv.description }} · measured {{ activeEnv.date }}
+          {{ activeEnv.description }} · MiiaJS {{ activeEnv.frameworks[0]!.version }} · measured {{ activeEnv.date }}
         </p>
       </UContainer>
     </div>
@@ -255,7 +258,8 @@ const textLink = 'inline-flex min-h-11 items-center gap-2 self-start text-ui fon
             How it is measured
           </h2>
           <p :class="lead">
-            All benchmarks run under controlled conditions with randomized server order to reduce bias.
+            Every round starts each server anew, in random order, and every second round runs the previous one in reverse, so a
+            slow drift of the machine hits all servers about equally.
           </p>
         </div>
 
@@ -316,12 +320,17 @@ const textLink = 'inline-flex min-h-11 items-center gap-2 self-start text-ui fon
           </div>
         </div>
 
-        <h3 :class="[subheading, 'mt-2 lg:mt-4']">
-          Frameworks compared
-        </h3>
+        <div class="mt-2 flex flex-col gap-1 lg:mt-4">
+          <h3 :class="subheading">
+            Frameworks compared
+          </h3>
+          <p class="font-mono text-meta text-muted">
+            versions of the {{ activeEnv.label }} run, {{ activeEnv.date }}
+          </p>
+        </div>
         <ul class="rounded-[8px] border border-default bg-elevated sm:hidden">
           <li
-            v-for="framework in frameworks"
+            v-for="framework in activeEnv.frameworks"
             :key="framework.name"
             class="flex flex-col gap-[3px] border-muted px-3.5 py-3 not-first:border-t"
           >
@@ -348,7 +357,7 @@ const textLink = 'inline-flex min-h-11 items-center gap-2 self-start text-ui fon
             </thead>
             <tbody>
               <tr
-                v-for="framework in frameworks"
+                v-for="framework in activeEnv.frameworks"
                 :key="framework.name"
                 class="border-t border-muted"
               >
@@ -422,7 +431,7 @@ const textLink = 'inline-flex min-h-11 items-center gap-2 self-start text-ui fon
             Run it yourself
           </h2>
           <p :class="[lead, 'max-w-split']">
-            The benchmark suite is open source. Its CLI lets you pick scenarios, runtimes and the number of passes.
+            The benchmark suite is open source. Its CLI lets you pick scenarios, runtimes and the number of rounds.
           </p>
           <NuxtLink
             to="https://github.com/miiajs/benchmarks"
